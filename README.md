@@ -181,4 +181,4 @@ These commands require SBT to be available in the system PATH. Alternatively, us
 
 ## Team Project
 
-TwitchChatPulse is developed as a collaborative Big Data project.
+*TwitchChatPulse is developed as a collaborative Big Data project.*
