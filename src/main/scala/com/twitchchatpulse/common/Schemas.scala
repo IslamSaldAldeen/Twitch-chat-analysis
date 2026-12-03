@@ -1,0 +1,28 @@
+
+package com.twitchchatpulse.common
+
+import org.apache.spark.sql.types._
+
+object Schemas {
+
+  val chatMessageSchema = StructType(Seq(
+    StructField("type", StringType, nullable = true),
+    StructField("channel", StringType, nullable = true),
+    StructField("ts_ms", LongType, nullable = true),
+    StructField("msg_id", StringType, nullable = true),
+    StructField("user_id", StringType, nullable = true),
+    StructField("username", StringType, nullable = true),
+    StructField("text", StringType, nullable = true),
+    StructField("badges", StringType, nullable = true),
+    StructField("emotes", StringType, nullable = true),
+    StructField("bits", IntegerType, nullable = true),
+    StructField("is_first_msg", BooleanType, nullable = true)
+  ))
+
+  val viewerCountSchema = StructType(Seq(
+    StructField("channel", StringType, nullable = true),
+    StructField("viewer_count", IntegerType, nullable = true),
+    StructField("game", StringType, nullable = true),
+    StructField("ts_ms", LongType, nullable = true)
+  ))
+}
