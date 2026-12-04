@@ -31,6 +31,11 @@ TwitchChatPulse/
 ├── producer/
 │   └── requirements.txt
 ├── dashboard/
+├── mongodb/
+│   ├── requirements.txt
+│   ├── db.py
+│   ├── create_collections.py
+│   └── seed_fake_data.py
 ├── data/
 │   └── sample/
 ├── docs/
@@ -130,6 +135,50 @@ Install the required dependencies:
 
 ```powershell
 pip install -r requirements.txt
+```
+
+## MongoDB Setup
+
+The scripts in `mongodb/` create the collections and indexes in the `twitch_chat_pulse` database and fill them with fake data, so the dashboard and the Spark jobs can be developed before real data exists. They read `MONGODB_URI` and `MONGODB_DATABASE` from `.env` (see [Configuration](#configuration)) and default to `mongodb://localhost:27017` and `twitch_chat_pulse`.
+
+MongoDB must be running (`docker compose up -d`). The commands below use the Windows `py` launcher; on other setups use `python` instead.
+
+Navigate to the mongodb directory, then create and activate a virtual environment:
+
+```powershell
+cd mongodb
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+Install the required dependencies:
+
+```powershell
+pip install -r requirements.txt
+```
+
+Create the collections and indexes (safe to run again):
+
+```powershell
+py create_collections.py
+```
+
+Insert fake data. Every fake document has the field `source: "fake"`:
+
+```powershell
+py seed_fake_data.py            # fake streams on fixed dates (late November 2026)
+py seed_fake_data.py --recent   # same data, but the streams end a few minutes ago
+py seed_fake_data.py --clear    # delete only the fake documents
+```
+
+The fake baselines use the categories `Just Chatting`, `Grand Theft Auto VI`, `Music` and `League of Legends`.
+
+Run `py seed_fake_data.py --clear` before real Spark jobs start writing, so fake and real documents never share a key. How Spark jobs must write to MongoDB (upserts, `idFieldList`) is explained in [docs/mongodb_writes.md](docs/mongodb_writes.md).
+
+Check the document counts:
+
+```powershell
+docker exec twitch-mongodb mongosh twitch_chat_pulse --quiet --eval "db.getCollectionNames().forEach(c => print(c, db[c].countDocuments()))"
 ```
 
 ## Configuration
