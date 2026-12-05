@@ -22,7 +22,7 @@ object Schemas {
   val viewerCountSchema = StructType(Seq(
     StructField("channel", StringType, nullable = true),
     StructField("viewer_count", IntegerType, nullable = true),
-    StructField("game", StringType, nullable = true),
+    StructField("category", StringType, nullable = true),
     StructField("ts_ms", LongType, nullable = true)
   ))
 }
