@@ -111,7 +111,11 @@ def handle_line(sock, raw: str, producer: KafkaProducer, stats: Stats) -> None:
     if event is None:
         stats.count_skipped(msg.command)
         return
-    future = producer.send(TOPIC, key=event["channel"], value=event)
+    future = producer.send(
+        TOPIC,
+        key=event["channel"].encode("utf-8"),
+        value=json.dumps(event, ensure_ascii=False).encode("utf-8"),
+    )
     future.add_errback(stats.count_kafka_error)
     stats.count_sent(event["type"])
 
@@ -167,8 +171,6 @@ def main() -> None:
 
     producer = KafkaProducer(
         bootstrap_servers=servers.split(","),
-        key_serializer=lambda key: key.encode("utf-8"),
-        value_serializer=lambda value: json.dumps(value, ensure_ascii=False).encode("utf-8"),
         linger_ms=50,                  # small delay so messages are sent in batches
     )
     log(f"[kafka] producer ready, topic {TOPIC} on {servers}")
