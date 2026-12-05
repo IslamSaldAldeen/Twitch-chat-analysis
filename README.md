@@ -134,6 +134,7 @@ docker exec twitch-kafka /opt/kafka/bin/kafka-topics.sh --list --bootstrap-serve
 | `emotes` | string | Twitch emote ranges, e.g. `301108032:0-8` (third-party emotes appear only in `text`) |
 | `bits` | int | `0` unless the message is a cheer |
 | `is_first_msg` | boolean | first message ever from this user in this channel |
+| `notice` | string | `usernotice` only: the kind of notice, from Twitch's `msg-id` tag, e.g. `raid`, `sub`, `resub`, `subgift` |
 
 Fields that don't apply to a `type` are `null`. Every Scala job reads this with the same `StructType`,
 defined once in `src/main/scala/com/twitchchatpulse/common/Schemas.scala`.

@@ -19,7 +19,8 @@ object Schemas {
     StructField("badges", StringType, nullable = true),
     StructField("emotes", StringType, nullable = true),
     StructField("bits", IntegerType, nullable = true),
-    StructField("is_first_msg", BooleanType, nullable = true)
+    StructField("is_first_msg", BooleanType, nullable = true),
+    StructField("notice", StringType, nullable = true)
   ))
 
   // Topic: viewer-counts
