@@ -41,6 +41,8 @@ TwitchChatPulse/
 ├── docs/
 ├── src/
 │   └── main/
+│       ├── resources/
+│       │   └── log4j2.properties
 │       └── scala/
 │           └── com/
 │               └── twitchchatpulse/
@@ -88,6 +90,8 @@ Stop the services:
 docker compose down
 ```
 
+Kafka and MongoDB data persist in Docker volumes: `docker compose down` keeps them, `docker compose down -v` deletes them.
+
 ## Kafka Topics
 
 The project uses two Kafka topics:
@@ -110,6 +114,204 @@ List available topics:
 ```powershell
 docker exec twitch-kafka /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server localhost:9092
 ```
+
+## Data contracts
+
+### Kafka topics
+
+| Topic | Key | Value |
+|---|---|---|
+| `chat-messages` | channel | chat event (JSON) |
+| `viewer-counts` | channel | viewer event (JSON) |
+
+### Chat event (`chat-messages`)
+
+| Field | Type | Example / meaning |
+|---|---|---|
+| `type` | string | `message`, `msg_deleted`, `timeout_ban`, `usernotice` |
+| `channel` | string | `theburntpeanut` (lowercase) |
+| `ts_ms` | long | `1795485961053`: Twitch event time in milliseconds (used for windows and watermarks) |
+| `msg_id` | string | message UUID (for `msg_deleted`: the deleted message's id) |
+| `user_id` | string | `1557790539` (use this, not `username`, to count distinct users) |
+| `username` | string | display name |
+| `text` | string | message text |
+| `badges` | string | `subscriber/12,premium/1` (empty if none) |
+| `emotes` | string | Twitch emote ranges, e.g. `301108032:0-8` (third-party emotes appear only in `text`) |
+| `bits` | int | `0` unless the message is a cheer |
+| `is_first_msg` | boolean | first message ever from this user in this channel |
+
+Fields that don't apply to a `type` are `null`. Every Scala job reads this with the same `StructType`,
+defined once in `src/main/scala/com/twitchchatpulse/common/Schemas.scala`.
+
+### Viewer event (`viewer-counts`)
+
+| Field | Type | Example / meaning |
+|---|---|---|
+| `channel` | string | `theburntpeanut` |
+| `viewer_count` | int | `36959` |
+| `category` | string | Twitch category: `Just Chatting`, `Music`, a game title |
+| `ts_ms` | long | time of the poll in milliseconds |
+| `stream_id` | string | Twitch stream id, identifies one broadcast |
+| `started_at` | string | stream start time (ISO 8601), to compute offsets for highlights |
+
+## MongoDB collections
+
+Database: `twitch_chat_pulse`. Times are stored as MongoDB `Date`.
+
+The collections and their indexes are created by `mongodb/create_collections.py` (see "MongoDB Setup").
+Each collection has a **unique index on its key**, so Spark jobs must write with upserts on that key.
+How to do this with the MongoDB Spark Connector (`idFieldList`, replace vs update, field types) is explained in
+[docs/mongodb_writes.md](docs/mongodb_writes.md).
+
+### `bot_risk`: one document per channel per 1-minute window
+
+Key: `channel` + `window_start`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `channel` | string | |
+| `category` | string | stream category |
+| `window_start`, `window_end` | Date | 1-minute event-time window |
+| `messages` | int | chat messages in the window |
+| `chatters_hll` | long | distinct chatters, `approx_count_distinct` |
+| `viewers` | int | latest viewer count in the window |
+| `chatters_per_1k` | double | `chatters_hll / viewers * 1000` |
+| `baseline_low`, `baseline_high` | double | normal range for this category and channel size (from `baselines`) |
+| `first_time_share` | double | share of chatters with `is_first_msg = true` |
+| `risk_level` | string | `low`, `medium`, `high` |
+
+### `baselines`: the normal chatter level per category and channel size
+
+Key: `category` + `size_bucket`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `category` | string | Twitch category, or `__all__` for the fallback document |
+| `size_bucket` | string | `<1k`, `1k-10k`, `10k-50k`, `50k+` (by viewers), or `__all__` |
+| `chatters_per_1k_low` | double | 25th percentile |
+| `chatters_per_1k_median` | double | median |
+| `chatters_per_1k_high` | double | 75th percentile |
+| `n_windows` | long | 1-minute windows used |
+| `n_channels` | int | channels used |
+| `computed_at` | Date | |
+
+A category with no baseline uses the fallback document (`__all__` / `__all__`).
+
+### `highlights`: one document per detected moment
+
+Key: `channel` + `window_start`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `channel` | string | |
+| `stream_id` | string | |
+| `window_start`, `window_end` | Date | the 10-second window that triggered it |
+| `offset_s` | int | seconds from stream start (matches the VOD timeline) |
+| `trigger_token` | string | word or emote that spiked, e.g. `LUL` |
+| `token_count` | long | Count-Min Sketch estimate in the window |
+| `baseline_count` | double | average count over the previous 5 minutes |
+| `msg_rate_ratio` | double | message rate vs previous 5 minutes, e.g. `5.0` |
+| `strength` | string | `medium`, `high` |
+| `matched_clip` | boolean | filled by the batch reports: a viewer clip exists within 30 s |
+| `clip_url` | string | the matching clip, or `null` |
+
+### `toxicity`: one document per channel per 5-minute window
+
+Key: `channel` + `window_start`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `channel` | string | |
+| `window_start`, `window_end` | Date | 5-minute window |
+| `messages` | int | messages scored |
+| `toxic_messages` | int | messages the model marked toxic |
+| `toxic_share` | double | `toxic_messages / messages` |
+| `toxic_users_hll` | long | distinct users who posted toxic messages |
+| `alert` | boolean | share jumped above the alert threshold |
+| `model` | string | Spark NLP model name and version |
+
+### `top_chatters`: one document per user per stream
+
+Key: `channel` + `stream_id` + `user_id`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `channel`, `stream_id` | string | |
+| `user_id`, `username` | string | |
+| `messages_est` | long | Count-Min Sketch estimate |
+| `rank` | int | position in the top-k |
+| `toxic_messages` | int | from the toxicity job |
+| `label` | string | `engaged` (varied messages) or `spammy` (repeated text) |
+| `updated_at` | Date | |
+
+### `spam_clusters`: one document per near-duplicate cluster
+
+Key: `channel` + `window_start` + `cluster_id`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `channel` | string | |
+| `window_start`, `window_end` | Date | 5-minute batch |
+| `cluster_id` | string | |
+| `accounts` | int | distinct accounts in the cluster |
+| `messages` | int | messages in the cluster |
+| `sample_text` | string | one representative message |
+| `user_ids` | array of string | up to 50 accounts |
+| `new_account_share` | double | share of first-time or badge-less accounts |
+| `avg_jaccard` | double | average similarity inside the cluster |
+| `kind` | string | `crowd_reaction` or `suspicious` |
+
+### `stream_reports`: one document per finished stream
+
+Key: `stream_id`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `channel`, `stream_id`, `category` | string | |
+| `started_at`, `ended_at` | Date | |
+| `duration_s` | int | |
+| `total_messages` | long | |
+| `distinct_chatters` | long | |
+| `avg_viewers`, `peak_viewers` | int | |
+| `bot_risk_level` | string | `low`, `medium`, `high` |
+| `suspicious_periods` | array | `{start_offset_s, end_offset_s, reason}` |
+| `highlights` | array | `{offset_s, trigger_token, strength, matched_clip}` |
+| `highlight_precision`, `highlight_recall` | double | against viewer-made clips |
+| `toxic_share` | double | whole stream |
+| `toxicity_peak` | object | `{offset_s, toxic_share}` |
+| `top_chatters` | array | `{username, messages_est, label}`, top 10 |
+| `generated_at` | Date | |
+
+### `clips`: viewer-made clips, the answer key for highlights
+
+Key: `clip_id`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `clip_id` | string | Twitch clip id |
+| `channel`, `stream_id` | string | |
+| `created_at` | Date | |
+| `vod_offset_s` | int | position in the stream, if Twitch provides it |
+| `duration_s` | double | |
+| `title`, `url` | string | |
+| `view_count` | int | |
+
+### `pds_benchmarks`: one document per experiment run
+
+No unique key: every run is inserted.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `structure` | string | `hll`, `cms`, `bloom`, `lsh` |
+| `experiment` | string | e.g. `distinct chatters per minute` |
+| `dataset` | string | recording file used |
+| `params` | object | e.g. `{rsd: 0.02}`, `{eps: 0.001, confidence: 0.99}`, `{fpp: 0.01, expected_items: 100000}`, `{num_hash_tables: 5, threshold: 0.6}` |
+| `n_items` | long | items processed |
+| `error_metric` | string | e.g. `mean relative error`, `false positive rate`, `recall` |
+| `error` | double | measured value |
+| `memory_bytes_approx`, `memory_bytes_exact` | long | |
+| `time_ms_approx`, `time_ms_exact` | long | |
+| `run_at` | Date | |
 
 ## Python Producer Setup
 
@@ -219,6 +421,56 @@ sbt "runMain com.twitchchatpulse.common.SparkSetupCheck"
 ```
 
 These commands require SBT to be available in the system PATH. Alternatively, use the SBT Tool Window in IntelliJ IDEA to run the corresponding tasks.
+
+### Running the Spark Kafka Check
+
+`SparkKafkaCheck` reads the `chat-messages` topic and prints every message to the console. Start the services and create the topics first.
+
+```bash
+sbt "runMain com.twitchchatpulse.streaming.SparkKafkaCheck"
+```
+
+The job saves its progress in a checkpoint folder, so after a restart it continues where it stopped. The default folder is `checkpoints/spark-kafka-check` inside the project (git-ignored). To use another folder, pass it as the first argument:
+
+```bash
+sbt "runMain com.twitchchatpulse.streaming.SparkKafkaCheck C:/path/to/checkpoint"
+```
+
+If Kafka's data was deleted (`docker compose down -v`), delete the `checkpoints/` folder before running again.
+
+To send test messages, open a second terminal and start the console producer, then type one JSON message per line (Ctrl+C to exit):
+
+```bash
+docker exec -it twitch-kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic chat-messages
+```
+
+Example message:
+
+```json
+{"type":"message","channel":"test_channel","ts_ms":1796500000000,"msg_id":"test-001","user_id":"123","username":"TestUser","text":"Hello TwitchChatPulse!","badges":"","emotes":"","bits":0,"is_first_msg":false}
+```
+
+In Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`, otherwise the `/opt/...` path is rewritten to a Windows path and the command fails:
+
+```bash
+MSYS_NO_PATHCONV=1 docker exec -it twitch-kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic chat-messages
+```
+
+### JVM Options (Java 17+)
+
+`build.sbt` runs programs in a separate JVM (`fork := true`) with the `--add-opens` flags that Spark needs on Java 17+, so `sbt run` and `sbt runMain` apply them automatically.
+
+If you start a program with IntelliJ's green run button (Application run configuration), the sbt settings are not used. Paste the same flags into the run configuration's **VM options**:
+
+```text
+-XX:+IgnoreUnrecognizedVMOptions --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/jdk.internal.ref=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.action=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED -Dio.netty.tryReflectionSetAccessible=true
+```
+
+If you change javaOptions in build.sbt, update this line too.
+
+### Windows Note
+
+Spark checkpoints need Hadoop's Windows binaries. Set `HADOOP_HOME` to a folder whose `bin` folder contains `winutils.exe` and `hadoop.dll`, and add `%HADOOP_HOME%\bin` to `PATH`.
 
 ## Service Ports
 

@@ -6,6 +6,9 @@ object SparkKafkaCheck {
 
   def main(args: Array[String]): Unit = {
 
+    // Checkpoint folder: first program argument, or a default folder inside the project (git-ignored)
+    val checkpointLocation = args.headOption.getOrElse("checkpoints/spark-kafka-check")
+
     val spark = SparkSession.builder()
       .appName("TwitchChatPulse Spark Kafka Check")
       .master("local[*]")
@@ -25,6 +28,7 @@ object SparkKafkaCheck {
       .format("console")
       .outputMode("append")
       .option("truncate", "false")
+      .option("checkpointLocation", checkpointLocation)
       .start()
 
     query.awaitTermination()
