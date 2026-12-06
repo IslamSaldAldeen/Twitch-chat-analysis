@@ -29,6 +29,11 @@ The system collects Twitch chat messages and stream metadata, processes data in 
 ```text
 TwitchChatPulse/
 ├── producer/
+│   ├── tests/
+│   │   └── test_chat_events.py
+│   ├── chat_events.py
+│   ├── chat_producer.py
+│   ├── irc_parser.py
 │   └── requirements.txt
 ├── dashboard/
 ├── data/
@@ -354,9 +359,35 @@ MONGODB_URI=mongodb://localhost:27017
 MONGODB_DATABASE=twitch_chat_pulse
 ```
 
-Twitch credentials are required when running Twitch API or chat collection components.
+Twitch credentials are required when running Twitch API components.
 
 Never commit real credentials or API secrets.
+
+## Chat Producer
+
+`producer/chat_producer.py` reads live Twitch chat and publishes every event to the `chat-messages` topic (key = channel), in the "Chat event" format described in "Data contracts". It connects anonymously (read-only), so no Twitch credentials are needed.
+
+1. Set up the virtual environment as described in "Python Producer Setup".
+
+2. Set the channels in `.env` (project root), comma-separated, without `#`:
+
+```dotenv
+TWITCH_CHANNELS=channel1,channel2,channel3
+```
+
+3. Start Kafka and create the topics (see "Kafka Topics"), then run from the `producer` folder:
+
+```powershell
+python chat_producer.py
+```
+
+Every 10 seconds it prints a throughput line (events per type, skipped IRC commands, total sent, Kafka errors). It reconnects to Twitch automatically. Stop it with Ctrl+C; buffered messages are sent to Kafka before it exits.
+
+Run the tests from the `producer` folder (no Kafka or Twitch needed):
+
+```powershell
+python -m unittest discover tests
+```
 
 ## Running the Scala Project
 
