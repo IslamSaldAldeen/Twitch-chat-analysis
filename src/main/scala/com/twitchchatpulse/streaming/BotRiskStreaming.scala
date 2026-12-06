@@ -27,7 +27,6 @@ object BotRiskStreaming {
         col("category"),
         col("size_bucket"),
         col("chatters_per_1k_low").cast("double").as("baseline_low"),
-        col("chatters_per_1k_median").cast("double").as("baseline_median"),
         col("chatters_per_1k_high").cast("double").as("baseline_high")
       )
       .cache()
@@ -54,19 +53,15 @@ object BotRiskStreaming {
 
     if (
       fallbackRows.head.isNullAt(2) ||
-        fallbackRows.head.isNullAt(3) ||
-        fallbackRows.head.isNullAt(4)
+        fallbackRows.head.isNullAt(3)
     ) {
       throw new IllegalStateException(
-        "The general baseline must contain low, median and high values."
+        "The general baseline must contain low and high values."
       )
     }
 
     val fallbackLow =
       fallbackRows.head.getAs[Double]("baseline_low")
-
-    val fallbackMedian =
-      fallbackRows.head.getAs[Double]("baseline_median")
 
     val fallbackHigh =
       fallbackRows.head.getAs[Double]("baseline_high")
@@ -82,7 +77,6 @@ object BotRiskStreaming {
         col("category").as("baseline_category"),
         col("size_bucket").as("baseline_size_bucket"),
         col("baseline_low").as("specific_low"),
-        col("baseline_median").as("specific_median"),
         col("baseline_high").as("specific_high")
       )
 
@@ -107,7 +101,7 @@ object BotRiskStreaming {
       .load()
       .selectExpr("CAST(value AS STRING) AS message")
       .select(
-        from_json(col("message"), Schemas.chatMessageSchema).as("data")
+        from_json(col("message"), Schemas.chatEvent).as("data")
       )
       .select("data.*")
       .withColumn("event_time", expr("timestamp_millis(ts_ms)"))
@@ -121,7 +115,7 @@ object BotRiskStreaming {
       .load()
       .selectExpr("CAST(value AS STRING) AS message")
       .select(
-        from_json(col("message"), Schemas.viewerCountSchema).as("data")
+        from_json(col("message"), Schemas.viewerEvent).as("data")
       )
       .select("data.*")
       .withColumn("event_time", expr("timestamp_millis(ts_ms)"))
@@ -135,19 +129,22 @@ object BotRiskStreaming {
         col("channel")
       )
       .agg(
-        count("*").as("message_count"),
-        approx_count_distinct(col("user_id")).as("unique_chatters")
+        count("*").as("messages"),
+        approx_count_distinct(col("user_id")).as("chatters_hll"),
+        approx_count_distinct(
+          when(col("is_first_msg") === true, col("user_id"))
+        ).as("first_time_chatters")
       )
 
     val viewerAggregates = viewerCounts
       .filter(col("viewer_count").isNotNull && col("viewer_count") > 0)
       .groupBy(
         window(col("event_time"), "1 minute"),
-        col("channel"),
-        col("category")
+        col("channel")
       )
       .agg(
-        avg(col("viewer_count")).as("avg_viewers")
+        max_by(col("viewer_count"), col("event_time")).as("viewers"),
+        max_by(col("category"), col("event_time")).as("category")
       )
 
     val joinedData = chatAggregates.alias("chat")
@@ -159,26 +156,38 @@ object BotRiskStreaming {
       )
       .select(
         col("chat.channel").as("channel"),
+        col("viewers.category").as("category"),
         col("chat.window.start").as("window_start"),
         col("chat.window.end").as("window_end"),
-        col("chat.message_count"),
-        col("chat.unique_chatters"),
-        col("viewers.avg_viewers"),
-        col("viewers.category").as("category")
+        col("chat.messages"),
+        col("chat.chatters_hll"),
+        col("chat.first_time_chatters"),
+        col("viewers.viewers")
       )
 
     val riskMetrics = joinedData
       .withColumn(
-        "chatters_per_1000_viewers",
-        (col("unique_chatters") / col("avg_viewers")) * 1000
+        "chatters_per_1k",
+        (col("chatters_hll").cast("double") / col("viewers")) * 1000.0
+      )
+      .withColumn(
+        "first_time_share",
+        when(
+          col("chatters_hll") > 0,
+          least(
+            lit(1.0),
+            col("first_time_chatters").cast("double") /
+              col("chatters_hll")
+          )
+        ).otherwise(lit(0.0))
       )
 
     val riskWithSizeBucket = riskMetrics
       .withColumn(
         "size_bucket",
-        when(col("avg_viewers") < 1000, lit("<1k"))
-          .when(col("avg_viewers") < 10000, lit("1k-10k"))
-          .when(col("avg_viewers") < 50000, lit("10k-50k"))
+        when(col("viewers") < 1000, lit("<1k"))
+          .when(col("viewers") < 10000, lit("1k-10k"))
+          .when(col("viewers") < 50000, lit("10k-50k"))
           .otherwise(lit("50k+"))
       )
 
@@ -196,31 +205,37 @@ object BotRiskStreaming {
         coalesce(col("specific_low"), lit(fallbackLow))
       )
       .withColumn(
-        "baseline_median",
-        coalesce(col("specific_median"), lit(fallbackMedian))
-      )
-      .withColumn(
         "baseline_high",
         coalesce(col("specific_high"), lit(fallbackHigh))
       )
       .withColumn(
         "risk_level",
         when(
-          col("chatters_per_1000_viewers") < col("baseline_low") * 0.5,
+          col("chatters_per_1k") < col("baseline_low") * 0.5,
           lit("high")
         )
           .when(
-            col("chatters_per_1000_viewers") < col("baseline_low"),
+            col("chatters_per_1k") < col("baseline_low"),
             lit("medium")
           )
           .otherwise(lit("low"))
       )
-      .drop(
-        "baseline_category",
-        "baseline_size_bucket",
-        "specific_low",
-        "specific_median",
-        "specific_high"
+      .withColumn("messages", col("messages").cast("int"))
+      .withColumn("viewers", col("viewers").cast("int"))
+      .withColumn("chatters_hll", col("chatters_hll").cast("long"))
+      .select(
+        col("channel"),
+        col("category"),
+        col("window_start"),
+        col("window_end"),
+        col("messages"),
+        col("chatters_hll"),
+        col("viewers"),
+        col("chatters_per_1k"),
+        col("baseline_low"),
+        col("baseline_high"),
+        col("first_time_share"),
+        col("risk_level")
       )
 
     val chatQuery = results.writeStream
