@@ -5,7 +5,7 @@ import com.johnsnowlabs.nlp.annotators.Tokenizer
 import com.johnsnowlabs.nlp.annotators.classifier.dl.RoBertaForSequenceClassification
 import com.twitchchatpulse.common.Schemas
 import org.apache.spark.ml.Pipeline
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, count, expr, from_json, lit, lower, ltrim, rand, sum, timestamp_millis, trim, when, window}
 
 /**
@@ -14,10 +14,13 @@ import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, cou
  * Reads chat events from the Kafka topic "chat-messages", keeps real user chat messages
  * (no service bots, no !commands), takes a random sample of them and scores each message
  * with the toxicity model. The scored messages are counted per channel in 5-minute windows
- * (toxic share, distinct toxic users, alert flag) and written to the console.
+ * (toxic share, distinct toxic users, alert flag) and upserted into the MongoDB collection
+ * "toxicity", one document per channel and window (see docs/mongodb_writes.md).
  *
  * Settings:
  *  - KAFKA_BOOTSTRAP_SERVERS env var (default localhost:9092)
+ *  - MONGODB_URI env var (default mongodb://localhost:27017)
+ *  - MONGODB_DATABASE env var (default twitch_chat_pulse)
  *  - TOXICITY_SAMPLE_RATE env var, share of messages to keep between 0.0 and 1.0 (default 1.0)
  *  - TOXICITY_ALERT_SHARE env var, toxic share that raises an alert (default 0.10)
  *  - TOXICITY_ALERT_MIN_MESSAGES env var, minimum messages in a window before an alert (default 50)
@@ -31,6 +34,12 @@ object ToxicityStreamingJob {
   private val defaultAlertMinMessages = 50
   private val defaultCheckpointLocation = "checkpoints/toxicity-stream"
   private val chatTopic = "chat-messages"
+  private val defaultMongoUri = "mongodb://localhost:27017"
+  private val defaultMongoDatabase = "twitch_chat_pulse"
+
+  // MongoDB collection and its unique key (used to upsert, see docs/mongodb_writes.md)
+  private val toxicityCollection = "toxicity"
+  private val toxicityKeyFields = "channel,window_start"
 
   // Toxicity model name, used to load the model
   val toxicityModelName = "roberta_toxicity_classifier_s_nlp"
@@ -55,6 +64,8 @@ object ToxicityStreamingJob {
     val sampleRate = sys.env.get("TOXICITY_SAMPLE_RATE").map(_.toDouble).getOrElse(defaultSampleRate)
     val alertShare = sys.env.get("TOXICITY_ALERT_SHARE").map(_.toDouble).getOrElse(defaultAlertShare)
     val alertMinMessages = sys.env.get("TOXICITY_ALERT_MIN_MESSAGES").map(_.toInt).getOrElse(defaultAlertMinMessages)
+    val mongoUri = sys.env.getOrElse("MONGODB_URI", defaultMongoUri)
+    val mongoDatabase = sys.env.getOrElse("MONGODB_DATABASE", defaultMongoDatabase)
     val checkpointLocation = args.headOption.getOrElse(defaultCheckpointLocation)
 
     // ===== 2. Spark session =====
@@ -75,6 +86,7 @@ object ToxicityStreamingJob {
     println(s"Sample rate:   $sampleRate")
     println(s"Alert share:   $alertShare")
     println(s"Alert min:     $alertMinMessages messages")
+    println(s"MongoDB:       $mongoUri, database $mongoDatabase, collection $toxicityCollection")
     println(s"Checkpoint:    $checkpointLocation")
     println(s"Model:         $modelLabel")
     println("================================")
@@ -162,16 +174,38 @@ object ToxicityStreamingJob {
         lit(modelLabel).as("model")
       )
 
-    // ===== 10. Console sink =====
-    // "update" writes every window that changed in this batch, so a window can appear
-    // several times with growing counts (the MongoDB upsert later overwrites it)
+    // ===== 10. MongoDB sink =====
+    // Each micro-batch is written as a normal batch write. With operationType "replace" and
+    // idFieldList set to the key, a row replaces the document with the same channel and
+    // window_start, or is inserted if there is none (upsert). mode("append") is required:
+    // "overwrite" would drop the whole collection.
+    // Declared with explicit types because foreachBatch also has a Java overload
+    val writeBatch: (DataFrame, Long) => Unit = (batchDf, batchId) => {
+      // persist so that count() and the write do not compute the batch twice
+      batchDf.persist()
+      val rows = batchDf.count()
+      if (rows > 0) {
+        batchDf.write
+          .format("mongodb")
+          .mode("append")
+          .option("spark.mongodb.connection.uri", mongoUri)
+          .option("spark.mongodb.database", mongoDatabase)
+          .option("spark.mongodb.collection", toxicityCollection)
+          .option("operationType", "replace")
+          .option("idFieldList", toxicityKeyFields)
+          .option("upsertDocument", "true")
+          .save()
+      }
+      println(s"Batch $batchId: wrote $rows rows to $toxicityCollection")
+      batchDf.unpersist()
+    }
+
+    // "update" emits every window that changed in this batch, so a window can be written
+    // several times with growing counts; the upsert simply overwrites the older document
     val query = windowed
       .writeStream
-      .format("console")
+      .foreachBatch(writeBatch)
       .outputMode("update")
-      .option("truncate", "false")
-      // The console sink shows only 20 rows per batch by default
-      .option("numRows", 1000)
       .option("checkpointLocation", checkpointLocation)
       .start()
 
