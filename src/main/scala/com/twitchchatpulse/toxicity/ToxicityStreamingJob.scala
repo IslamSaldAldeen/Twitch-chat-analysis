@@ -1,12 +1,9 @@
 package com.twitchchatpulse.toxicity
 
-import com.johnsnowlabs.nlp.{DocumentAssembler, SparkNLP}
-import com.johnsnowlabs.nlp.annotators.Tokenizer
-import com.johnsnowlabs.nlp.annotators.classifier.dl.RoBertaForSequenceClassification
 import com.twitchchatpulse.common.Schemas
-import org.apache.spark.ml.Pipeline
+import com.twitchchatpulse.toxicity.ToxicityPipeline.{addIsToxic, buildPipelineModel, filterChatMessages, modelLabel}
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, count, expr, from_json, least, lit, lower, ltrim, rand, sum, timestamp_millis, trim, when, window}
+import org.apache.spark.sql.functions.{approx_count_distinct, col, count, from_json, least, lit, rand, sum, timestamp_millis, when, window}
 import org.apache.spark.sql.streaming.StreamingQueryListener
 
 import java.time.LocalTime
@@ -49,21 +46,8 @@ object ToxicityStreamingJob {
   private val toxicityCollection = "toxicity"
   private val toxicityKeyFields = "channel,window_start"
 
-  // Toxicity model name, used to load the model
-  val toxicityModelName = "roberta_toxicity_classifier_s_nlp"
-
-  // Model name plus Spark NLP version, stored in the "model" field,
-  // e.g. "roberta_toxicity_classifier_s_nlp (spark-nlp 7.0.1)"
-  val modelLabel = s"$toxicityModelName (spark-nlp ${SparkNLP.currentVersion})"
-
-  // The model has two labels: "toxic" and "neutral"
-  private val toxicLabel = "toxic"
-
-  // Known service bots (lowercase). Their messages are not real chat, so they are dropped.
-  val serviceBots: Seq[String] = Seq(
-    "streamelements", "nightbot", "moobot", "fossabot",
-    "streamlabs", "wizebot", "soundalerts", "sery_bot"
-  )
+  // The model name and label, service bot list, message filter and model pipeline are
+  // shared with the batch label export (see ToxicityPipeline). modelLabel goes into the "model" field.
 
   def main(args: Array[String]): Unit = {
 
@@ -89,8 +73,6 @@ object ToxicityStreamingJob {
 
     spark.sparkContext.setLogLevel("WARN")
 
-    import spark.implicits._
-
     println("================================")
     println(s"Kafka servers: $bootstrapServers")
     println(s"Sample rate:   $sampleRate")
@@ -106,25 +88,7 @@ object ToxicityStreamingJob {
     // ===== 3. Toxicity model (built once at startup) =====
     val loadStart = System.nanoTime()
 
-    val documentAssembler = new DocumentAssembler()
-      .setInputCol("text")
-      .setOutputCol("document")
-
-    val tokenizer = new Tokenizer()
-      .setInputCols("document")
-      .setOutputCol("token")
-
-    // pretrained() downloads to ~/cache_pretrained on the first run, later runs only load from disk
-    val classifier = RoBertaForSequenceClassification.pretrained(toxicityModelName, "en")
-      .setInputCols("document", "token")
-      .setOutputCol("prediction")
-      // Larger batches gave the same message different scores depending on its neighbours
-      .setBatchSize(1)
-
-    // The Tokenizer must be fitted, so we fit once on an empty DataFrame with a "text" column
-    val pipelineModel = new Pipeline()
-      .setStages(Array(documentAssembler, tokenizer, classifier))
-      .fit(Seq.empty[String].toDF("text"))
+    val pipelineModel = buildPipelineModel(spark)
 
     val loadSeconds = (System.nanoTime() - loadStart) / 1e9
     println(f"Model load time: $loadSeconds%.1f s")
@@ -147,21 +111,16 @@ object ToxicityStreamingJob {
       .withColumn("event_time", timestamp_millis(col("ts_ms")))
 
     // ===== 6. Filter =====
-    // coalesce turns a null username into "" so the bot check is false instead of null (null would drop the row)
-    val chatMessages = events
-      .filter(col("type") === "message")
-      .filter(trim(col("text")) =!= "")
-      .filter(!coalesce(lower(col("username")), lit("")).isin(serviceBots: _*))
-      .filter(!ltrim(col("text")).startsWith("!"))
+    // Real user chat messages only: no service bots, no !commands, no empty text
+    val chatMessages = filterChatMessages(events)
 
     // ===== 7. Sample =====
     // rand() is uniform in [0, 1), so a rate of 1.0 keeps every message
     val sampled = chatMessages.filter(rand() < sampleRate)
 
     // ===== 8. Score toxicity =====
-    // Each message is one document, so prediction.result[0] is its label
-    val scored = pipelineModel.transform(sampled)
-      .withColumn("is_toxic", expr("prediction.result[0]") === toxicLabel)
+    // Adds is_toxic from each message's predicted label
+    val scored = addIsToxic(pipelineModel, sampled)
 
     // ===== 9. Windowed aggregation =====
     // The watermark lets Spark drop a window's state once the newest event time
