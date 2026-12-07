@@ -1,34 +1,43 @@
 package com.twitchchatpulse.toxicity
 
-import com.johnsnowlabs.nlp.DocumentAssembler
+import com.johnsnowlabs.nlp.{DocumentAssembler, SparkNLP}
 import com.johnsnowlabs.nlp.annotators.Tokenizer
 import com.johnsnowlabs.nlp.annotators.classifier.dl.RoBertaForSequenceClassification
 import com.twitchchatpulse.common.Schemas
 import org.apache.spark.ml.Pipeline
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.functions.{coalesce, col, expr, from_json, lit, lower, ltrim, rand, timestamp_millis, trim}
+import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, count, expr, from_json, lit, lower, ltrim, rand, sum, timestamp_millis, trim, when, window}
 
 /**
  * Toxicity streaming job.
  *
  * Reads chat events from the Kafka topic "chat-messages", keeps real user chat messages
- * (no service bots, no !commands), takes a random sample of them, scores each message
- * with the toxicity model and writes the result to the console.
+ * (no service bots, no !commands), takes a random sample of them and scores each message
+ * with the toxicity model. The scored messages are counted per channel in 5-minute windows
+ * (toxic share, distinct toxic users, alert flag) and written to the console.
  *
  * Settings:
  *  - KAFKA_BOOTSTRAP_SERVERS env var (default localhost:9092)
  *  - TOXICITY_SAMPLE_RATE env var, share of messages to keep between 0.0 and 1.0 (default 1.0)
+ *  - TOXICITY_ALERT_SHARE env var, toxic share that raises an alert (default 0.10)
+ *  - TOXICITY_ALERT_MIN_MESSAGES env var, minimum messages in a window before an alert (default 50)
  *  - first program argument: checkpoint folder (default checkpoints/toxicity-stream)
  */
 object ToxicityStreamingJob {
 
   private val defaultBootstrapServers = "localhost:9092"
   private val defaultSampleRate = 1.0
+  private val defaultAlertShare = 0.10
+  private val defaultAlertMinMessages = 50
   private val defaultCheckpointLocation = "checkpoints/toxicity-stream"
   private val chatTopic = "chat-messages"
 
-  // Toxicity model name. It will also be stored in the "model" field in MongoDB.
+  // Toxicity model name, used to load the model
   val toxicityModelName = "roberta_toxicity_classifier_s_nlp"
+
+  // Model name plus Spark NLP version, stored in the "model" field,
+  // e.g. "roberta_toxicity_classifier_s_nlp (spark-nlp 7.0.1)"
+  val modelLabel = s"$toxicityModelName (spark-nlp ${SparkNLP.currentVersion})"
 
   // The model has two labels: "toxic" and "neutral"
   private val toxicLabel = "toxic"
@@ -44,6 +53,8 @@ object ToxicityStreamingJob {
     // ===== 1. Settings =====
     val bootstrapServers = sys.env.getOrElse("KAFKA_BOOTSTRAP_SERVERS", defaultBootstrapServers)
     val sampleRate = sys.env.get("TOXICITY_SAMPLE_RATE").map(_.toDouble).getOrElse(defaultSampleRate)
+    val alertShare = sys.env.get("TOXICITY_ALERT_SHARE").map(_.toDouble).getOrElse(defaultAlertShare)
+    val alertMinMessages = sys.env.get("TOXICITY_ALERT_MIN_MESSAGES").map(_.toInt).getOrElse(defaultAlertMinMessages)
     val checkpointLocation = args.headOption.getOrElse(defaultCheckpointLocation)
 
     // ===== 2. Spark session =====
@@ -62,8 +73,10 @@ object ToxicityStreamingJob {
     println("================================")
     println(s"Kafka servers: $bootstrapServers")
     println(s"Sample rate:   $sampleRate")
+    println(s"Alert share:   $alertShare")
+    println(s"Alert min:     $alertMinMessages messages")
     println(s"Checkpoint:    $checkpointLocation")
-    println(s"Model:         $toxicityModelName")
+    println(s"Model:         $modelLabel")
     println("================================")
 
     // ===== 3. Toxicity model (built once at startup) =====
@@ -123,12 +136,39 @@ object ToxicityStreamingJob {
     val scored = pipelineModel.transform(sampled)
       .withColumn("is_toxic", expr("prediction.result[0]") === toxicLabel)
 
-    // ===== 9. Console sink =====
-    val query = scored
-      .select("channel", "username", "text", "is_toxic", "event_time")
+    // ===== 9. Windowed aggregation =====
+    // The watermark lets Spark drop a window's state once the newest event time
+    // is more than 2 minutes past that window's end; later messages are ignored.
+    val windowed = scored
+      .withWatermark("event_time", "2 minutes")
+      .groupBy(window(col("event_time"), "5 minutes"), col("channel"))
+      .agg(
+        count(lit(1)).cast("int").as("messages"),
+        sum(when(col("is_toxic"), 1).otherwise(0)).cast("int").as("toxic_messages"),
+        // when() without otherwise() gives null for non-toxic rows, and nulls are not counted
+        approx_count_distinct(when(col("is_toxic"), col("user_id"))).as("toxic_users_hll")
+      )
+      .withColumn("toxic_share", col("toxic_messages").cast("double") / col("messages"))
+      .withColumn("alert", col("toxic_share") >= alertShare && col("messages") >= alertMinMessages)
+      .select(
+        col("channel"),
+        col("window.start").as("window_start"),
+        col("window.end").as("window_end"),
+        col("messages"),
+        col("toxic_messages"),
+        col("toxic_share"),
+        col("toxic_users_hll"),
+        col("alert"),
+        lit(modelLabel).as("model")
+      )
+
+    // ===== 10. Console sink =====
+    // "update" writes every window that changed in this batch, so a window can appear
+    // several times with growing counts (the MongoDB upsert later overwrites it)
+    val query = windowed
       .writeStream
       .format("console")
-      .outputMode("append")
+      .outputMode("update")
       .option("truncate", "false")
       // The console sink shows only 20 rows per batch by default
       .option("numRows", 1000)
