@@ -6,7 +6,11 @@ import com.johnsnowlabs.nlp.annotators.classifier.dl.RoBertaForSequenceClassific
 import com.twitchchatpulse.common.Schemas
 import org.apache.spark.ml.Pipeline
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, count, expr, from_json, lit, lower, ltrim, rand, sum, timestamp_millis, trim, when, window}
+import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, count, expr, from_json, least, lit, lower, ltrim, rand, sum, timestamp_millis, trim, when, window}
+import org.apache.spark.sql.streaming.StreamingQueryListener
+
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 
 /**
  * Toxicity streaming job.
@@ -24,6 +28,8 @@ import org.apache.spark.sql.functions.{approx_count_distinct, coalesce, col, cou
  *  - TOXICITY_SAMPLE_RATE env var, share of messages to keep between 0.0 and 1.0 (default 1.0)
  *  - TOXICITY_ALERT_SHARE env var, toxic share that raises an alert (default 0.10)
  *  - TOXICITY_ALERT_MIN_MESSAGES env var, minimum messages in a window before an alert (default 50)
+ *  - TOXICITY_MAX_OFFSETS_PER_TRIGGER env var, most Kafka events read per micro-batch (default 3000)
+ *  - TOXICITY_STARTING_OFFSETS env var, where a new checkpoint starts reading: earliest or latest (default earliest)
  *  - first program argument: checkpoint folder (default checkpoints/toxicity-stream)
  */
 object ToxicityStreamingJob {
@@ -32,6 +38,8 @@ object ToxicityStreamingJob {
   private val defaultSampleRate = 1.0
   private val defaultAlertShare = 0.10
   private val defaultAlertMinMessages = 50
+  private val defaultMaxOffsetsPerTrigger = 3000L
+  private val defaultStartingOffsets = "earliest"
   private val defaultCheckpointLocation = "checkpoints/toxicity-stream"
   private val chatTopic = "chat-messages"
   private val defaultMongoUri = "mongodb://localhost:27017"
@@ -64,6 +72,8 @@ object ToxicityStreamingJob {
     val sampleRate = sys.env.get("TOXICITY_SAMPLE_RATE").map(_.toDouble).getOrElse(defaultSampleRate)
     val alertShare = sys.env.get("TOXICITY_ALERT_SHARE").map(_.toDouble).getOrElse(defaultAlertShare)
     val alertMinMessages = sys.env.get("TOXICITY_ALERT_MIN_MESSAGES").map(_.toInt).getOrElse(defaultAlertMinMessages)
+    val maxOffsetsPerTrigger = sys.env.get("TOXICITY_MAX_OFFSETS_PER_TRIGGER").map(_.toLong).getOrElse(defaultMaxOffsetsPerTrigger)
+    val startingOffsets = sys.env.getOrElse("TOXICITY_STARTING_OFFSETS", defaultStartingOffsets)
     val mongoUri = sys.env.getOrElse("MONGODB_URI", defaultMongoUri)
     val mongoDatabase = sys.env.getOrElse("MONGODB_DATABASE", defaultMongoDatabase)
     val checkpointLocation = args.headOption.getOrElse(defaultCheckpointLocation)
@@ -88,6 +98,8 @@ object ToxicityStreamingJob {
     println(s"Alert min:     $alertMinMessages messages")
     println(s"MongoDB:       $mongoUri, database $mongoDatabase, collection $toxicityCollection")
     println(s"Checkpoint:    $checkpointLocation")
+    println(s"Start offsets: $startingOffsets (only used by a new checkpoint)")
+    println(s"Max per batch: $maxOffsetsPerTrigger Kafka events")
     println(s"Model:         $modelLabel")
     println("================================")
 
@@ -122,7 +134,10 @@ object ToxicityStreamingJob {
       .format("kafka")
       .option("kafka.bootstrap.servers", bootstrapServers)
       .option("subscribe", chatTopic)
-      .option("startingOffsets", "earliest")
+      // Only used when the checkpoint is new; otherwise Spark resumes from the checkpoint's offsets
+      .option("startingOffsets", startingOffsets)
+      // Caps each micro-batch, so a large backlog is read in several small batches
+      .option("maxOffsetsPerTrigger", maxOffsetsPerTrigger)
       .load()
 
     // ===== 5. Parse JSON =====
@@ -160,6 +175,9 @@ object ToxicityStreamingJob {
         // when() without otherwise() gives null for non-toxic rows, and nulls are not counted
         approx_count_distinct(when(col("is_toxic"), col("user_id"))).as("toxic_users_hll")
       )
+      // HLL is an estimate and can slightly overcount on small numbers,
+      // so distinct toxic users is capped at the number of toxic messages
+      .withColumn("toxic_users_hll", least(col("toxic_users_hll"), col("toxic_messages").cast("long")))
       .withColumn("toxic_share", col("toxic_messages").cast("double") / col("messages"))
       .withColumn("alert", col("toxic_share") >= alertShare && col("messages") >= alertMinMessages)
       .select(
@@ -199,6 +217,23 @@ object ToxicityStreamingJob {
       println(s"Batch $batchId: wrote $rows rows to $toxicityCollection")
       batchDf.unpersist()
     }
+
+    // ===== 11. Progress log =====
+    // One line per micro-batch: how many Kafka events it read and how fast they were processed
+    val timeFormat = DateTimeFormatter.ofPattern("HH:mm:ss")
+    spark.streams.addListener(new StreamingQueryListener {
+      override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = ()
+
+      override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = {
+        val p = event.progress
+        val durationS = p.durationMs.getOrDefault("triggerExecution", 0L) / 1000.0
+        println(f"Progress ${LocalTime.now.format(timeFormat)} | batch ${p.batchId} | " +
+          f"input rows ${p.numInputRows} | input ${p.inputRowsPerSecond}%.1f rows/s | " +
+          f"processed ${p.processedRowsPerSecond}%.1f rows/s | duration $durationS%.1f s")
+      }
+
+      override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent): Unit = ()
+    })
 
     // "update" emits every window that changed in this batch, so a window can be written
     // several times with growing counts; the upsert simply overwrites the older document
