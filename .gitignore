@@ -66,6 +66,10 @@ pip-wheel-metadata/
 data/raw/
 data/processed/
 
+# Spark local output
+spark-warehouse/
+checkpoints/
+
 # OS files
 Thumbs.db
 # IntelliJ IDEA project settings
