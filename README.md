@@ -515,15 +515,20 @@ Recordings are not committed: `data/recordings/` is in `.gitignore`.
 python replay.py --session evening1 --speed 10
 ```
 
+- `--session`: a recording in `data/recordings/`.
+- `--path`: any other folder, instead of `--session`, e.g. `../data/sample`.
 - `--speed`: `1` (default, original timing), `10` or `50` times faster. Only the sending is faster. By default every event keeps its original `ts_ms`, so the time between events in the data does not change.
 - `--shift-to-now`: moves `ts_ms` and `started_at` so that the recording starts now.
 
 | Purpose | Command |
 |---|---|
 | Tests | `python replay.py --session evening1 --speed 10` (or `50`) |
+| Tests without your own recording | `python replay.py --path ../data/sample --speed 10` |
 | Demo that looks live | `python replay.py --session evening1 --speed 1 --shift-to-now` |
 
 Use `--shift-to-now` only with `--speed 1`: at 10x or 50x, the event times would run ahead of the clock into the future.
+
+`data/sample/` contains about 5 minutes of real chat and viewer counts from two channels, with the users anonymized. Its files are named `chat_sample.jsonl` and `viewer_counts_sample.jsonl`; replay looks for these names when a folder has no `chat_messages.jsonl` or `viewer_counts.jsonl`.
 
 Every 10 seconds it prints the progress, and at the end how many events were sent and confirmed by Kafka.
 

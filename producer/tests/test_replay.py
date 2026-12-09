@@ -4,15 +4,19 @@ Run from the producer/ folder:
     python -m unittest discover tests
 """
 
+import contextlib
 import io
 import json
+import tempfile
 import unittest
 from collections import Counter
+from pathlib import Path
 from unittest import mock
 
 import replay
-from replay import (Replay, merge_items, read_items, send_time, shift_event, shift_iso,
-                    shift_offset_ms)
+from recorder import RECORDINGS_DIR
+from replay import (Replay, find_files, merge_items, parse_args, read_items, recording_folder,
+                    send_time, shift_event, shift_iso, shift_offset_ms)
 
 CHAT, VIEWERS = "chat-messages", "viewer-counts"
 
@@ -51,6 +55,53 @@ class ReadItemsTest(unittest.TestCase):
     def test_null_ts_takes_the_previous_position(self):
         result = items([line(1, None), line(2, 100), line(3, None), line(4, 200)])
         self.assertEqual([item.position_ms for item in result], [0, 100, 100, 200])
+
+
+class SourceTest(unittest.TestCase):
+
+    def test_session_is_a_folder_in_recordings(self):
+        args = parse_args(["--session", "evening1"])
+        self.assertEqual(recording_folder(args), RECORDINGS_DIR / "evening1")
+
+    def test_path_is_used_as_it_is(self):
+        args = parse_args(["--path", "../data/sample"])
+        self.assertEqual(recording_folder(args), Path("../data/sample"))
+
+    def test_exactly_one_source_is_required(self):
+        for argv in ([], ["--session", "evening1", "--path", "../data/sample"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_args(argv)
+
+
+class FindFilesTest(unittest.TestCase):
+
+    def find(self, *names: str) -> dict[str, str]:
+        """Create these files in a temporary folder and return {file name: topic} found there."""
+        with tempfile.TemporaryDirectory() as folder:
+            for name in names:
+                (Path(folder) / name).touch()
+            return {path.name: topic for path, topic in find_files(Path(folder))}
+
+    def test_recording_names(self):
+        self.assertEqual(self.find("chat_messages.jsonl", "viewer_counts.jsonl"),
+                         {"chat_messages.jsonl": CHAT, "viewer_counts.jsonl": VIEWERS})
+
+    def test_sample_names(self):
+        self.assertEqual(self.find("chat_sample.jsonl", "viewer_counts_sample.jsonl"),
+                         {"chat_sample.jsonl": CHAT, "viewer_counts_sample.jsonl": VIEWERS})
+
+    def test_recording_names_win_and_are_not_mixed_with_sample_names(self):
+        self.assertEqual(self.find("chat_messages.jsonl", "chat_sample.jsonl", "viewer_counts_sample.jsonl"),
+                         {"chat_messages.jsonl": CHAT})
+
+    def test_one_file_is_enough(self):
+        self.assertEqual(self.find("viewer_counts.jsonl"), {"viewer_counts.jsonl": VIEWERS})
+        self.assertEqual(self.find("chat_sample.jsonl"), {"chat_sample.jsonl": CHAT})
+
+    def test_no_files(self):
+        self.assertEqual(self.find("other.jsonl"), {})
+        self.assertEqual(find_files(Path("no/such/folder")), [])
 
 
 class MergeTest(unittest.TestCase):

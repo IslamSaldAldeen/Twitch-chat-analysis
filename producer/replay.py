@@ -2,6 +2,7 @@
 
 Run from the producer/ folder:
     python replay.py --session <session> --speed <1|10|50> [--shift-to-now]
+    python replay.py --path ../data/sample --speed <1|10|50> [--shift-to-now]
 
 Record a session with the --record option of chat_producer.py and viewer_poller.py.
 Settings come from the .env file in the project root:
@@ -29,6 +30,8 @@ from recorder import CHAT_FILE, RECORDINGS_DIR, VIEWER_FILE, session_name
 from viewer_poller import KAFKA_TIMEOUT_S, TOPIC as VIEWER_TOPIC
 
 FILES = ((VIEWER_FILE, VIEWER_TOPIC), (CHAT_FILE, CHAT_TOPIC))
+# Names in data/sample/, used for a folder without the files above
+SAMPLE_FILES = (("viewer_counts_sample.jsonl", VIEWER_TOPIC), ("chat_sample.jsonl", CHAT_TOPIC))
 PROGRESS_INTERVAL_S = 10
 # Longest single sleep, so progress lines and Ctrl+C also work in a long gap
 MAX_SLEEP_S = 0.5
@@ -65,6 +68,15 @@ def read_items(lines: Iterable[bytes], topic: str, skipped: Counter) -> Iterator
 def read_file(path: Path, topic: str, skipped: Counter) -> Iterator[Item]:
     with open(path, "rb") as file:         # a binary file is split on \n only
         yield from read_items(file, topic, skipped)
+
+
+def find_files(folder: Path) -> list[tuple[Path, str]]:
+    """Return the (file, topic) pairs to replay. Recording and sample names are never mixed."""
+    for names in (FILES, SAMPLE_FILES):
+        files = [(folder / name, topic) for name, topic in names if (folder / name).is_file()]
+        if files:
+            return files
+    return []
 
 
 def merge_items(*streams: Iterable[Item]) -> Iterator[Item]:
@@ -186,21 +198,28 @@ class Replay:
             f"{self.null_ts} without ts_ms, in {seconds:.1f}s")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Publish a recorded session to Kafka again.")
-    parser.add_argument("--session", required=True, type=session_name,
-                        help="folder name in data/recordings/")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--session", type=session_name, help="folder name in data/recordings/")
+    source.add_argument("--path", type=Path, help="any folder with recorded files, e.g. ../data/sample")
     parser.add_argument("--speed", type=int, choices=(1, 10, 50), default=1,
                         help="how many times faster than the original (default: 1)")
     parser.add_argument("--shift-to-now", action="store_true",
                         help="move the event times so that the recording starts now")
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def recording_folder(args: argparse.Namespace) -> Path:
+    if args.path is not None:
+        return args.path                   # relative to the current folder
+    return RECORDINGS_DIR / args.session
 
 
 def main() -> None:
     args = parse_args()
-    folder = RECORDINGS_DIR / args.session
-    files = [(folder / name, topic) for name, topic in FILES if (folder / name).is_file()]
+    folder = recording_folder(args)
+    files = find_files(folder)
     if not files:
         raise SystemExit(f"No recording found in {folder}")
     load_dotenv(Path(__file__).resolve().parent.parent / ".env")
