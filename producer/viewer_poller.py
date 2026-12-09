@@ -2,6 +2,8 @@
 
 Run from the producer/ folder:
     python viewer_poller.py
+    python viewer_poller.py --record <session>   also save the events to
+        data/recordings/<session>/viewer_counts.jsonl
 
 Settings come from the .env file in the project root:
     TWITCH_CHANNELS          comma-separated channel names, e.g. theburntpeanut,shroud
@@ -10,6 +12,7 @@ Settings come from the .env file in the project root:
     KAFKA_BOOTSTRAP_SERVERS  e.g. localhost:9092
 """
 
+import argparse
 import json
 import math
 import os
@@ -25,6 +28,7 @@ from kafka import KafkaProducer
 from kafka.errors import KafkaError
 
 from chat_producer import log, parse_channels
+from recorder import RECORDINGS_DIR, VIEWER_FILE, Recorder, session_name
 from viewer_events import to_viewer_event
 
 TOKEN_URL = "https://id.twitch.tv/oauth2/token"
@@ -132,16 +136,16 @@ class TwitchClient:
                 raise PollError("unexpected streams answer from Twitch") from None
 
 
-def publish(producer: KafkaProducer, events: list[dict], errors: list[str]) -> int:
+def publish(producer: KafkaProducer, events: list[dict], errors: list[str],
+            recorder: Recorder | None) -> int:
     """Send the events to Kafka and return how many were confirmed."""
     futures = []
     try:
         for event in events:
-            futures.append(producer.send(
-                TOPIC,
-                key=event["channel"].encode("utf-8"),
-                value=json.dumps(event, ensure_ascii=False).encode("utf-8"),
-            ))
+            value = json.dumps(event, ensure_ascii=False).encode("utf-8")
+            futures.append(producer.send(TOPIC, key=event["channel"].encode("utf-8"), value=value))
+            if recorder:
+                recorder.write(value)
         producer.flush(timeout=KAFKA_TIMEOUT_S)
     except KafkaError:
         pass                               # the unconfirmed events are counted below
@@ -151,7 +155,8 @@ def publish(producer: KafkaProducer, events: list[dict], errors: list[str]) -> i
     return sent
 
 
-def poll_once(client: TwitchClient, producer: KafkaProducer, channels: list[str]) -> None:
+def poll_once(client: TwitchClient, producer: KafkaProducer, channels: list[str],
+              recorder: Recorder | None) -> None:
     ts_ms = int(time.time() * 1000)        # one time for all events of this poll
     errors = []
     events = []
@@ -169,17 +174,18 @@ def poll_once(client: TwitchClient, producer: KafkaProducer, channels: list[str]
             except (KeyError, TypeError, ValueError, AttributeError):
                 errors.append("unexpected stream object from Twitch")
 
-    sent = publish(producer, events, errors)
+    sent = publish(producer, events, errors, recorder)
     detail = f" ({'; '.join(errors)})" if errors else ""
     log(f"[poll] live: {live}/{len(channels)} | sent: {sent} | errors: {len(errors)}{detail}")
 
 
-def poll_loop(client: TwitchClient, producer: KafkaProducer, channels: list[str]) -> None:
+def poll_loop(client: TwitchClient, producer: KafkaProducer, channels: list[str],
+              recorder: Recorder | None) -> None:
     start = time.monotonic()
     tick = 0
     while True:
         try:
-            poll_once(client, producer, channels)
+            poll_once(client, producer, channels, recorder)
         except Exception as exc:           # one failed poll must never stop the loop
             log(f"[poll] failed: {type(exc).__name__}")
         # Ticks are at start + 60 s, start + 120 s, ... so the poll duration adds no drift.
@@ -189,7 +195,15 @@ def poll_loop(client: TwitchClient, producer: KafkaProducer, channels: list[str]
         time.sleep(max(0, start + tick * POLL_INTERVAL_S - time.monotonic()))
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Publish Twitch viewer counts to Kafka.")
+    parser.add_argument("--record", metavar="SESSION", type=session_name,
+                        help="also save the events to data/recordings/SESSION/viewer_counts.jsonl")
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     load_dotenv(Path(__file__).resolve().parent.parent / ".env")
     channels = parse_channels(os.getenv("TWITCH_CHANNELS", ""))
     if not channels:
@@ -200,6 +214,13 @@ def main() -> None:
         raise SystemExit("TWITCH_CLIENT_ID or TWITCH_CLIENT_SECRET is empty. "
                          "Set both in the .env file in the project root.")
     servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+
+    recorder = None
+    if args.record:
+        try:
+            recorder = Recorder(RECORDINGS_DIR / args.record / VIEWER_FILE, log)
+        except OSError as exc:
+            raise SystemExit(f"Cannot open the recording file: {exc}") from None
 
     try:
         producer = KafkaProducer(
@@ -212,10 +233,12 @@ def main() -> None:
     log(f"[poll] polling {len(channels)} channel(s) every {POLL_INTERVAL_S}s: {', '.join(channels)}")
 
     try:
-        poll_loop(TwitchClient(client_id, client_secret), producer, channels)
+        poll_loop(TwitchClient(client_id, client_secret), producer, channels, recorder)
     except KeyboardInterrupt:
         log("stopping")
     finally:
+        if recorder:
+            recorder.close()               # first, before the Kafka shutdown
         try:
             producer.flush(timeout=KAFKA_TIMEOUT_S)
         except KafkaError:
