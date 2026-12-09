@@ -31,10 +31,14 @@ TwitchChatPulse/
 ├── producer/
 │   ├── tests/
 │   │   ├── test_chat_events.py
+│   │   ├── test_recorder.py
+│   │   ├── test_replay.py
 │   │   └── test_viewer_events.py
 │   ├── chat_events.py
 │   ├── chat_producer.py
 │   ├── irc_parser.py
+│   ├── recorder.py
+│   ├── replay.py
 │   ├── viewer_events.py
 │   ├── viewer_poller.py
 │   └── requirements.txt
@@ -45,6 +49,7 @@ TwitchChatPulse/
 │   ├── create_collections.py
 │   └── seed_fake_data.py
 ├── data/
+│   ├── recordings/        (local only, not committed)
 │   └── sample/
 ├── docs/
 ├── src/
@@ -478,6 +483,51 @@ Check the events in the topic (Ctrl+C to exit):
 ```powershell
 docker exec -it twitch-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic viewer-counts --from-beginning
 ```
+
+## Recording and Replay
+
+Record live events to files once, then replay them into Kafka as often as needed, without live streams or Twitch credentials. Run all commands from the `producer` folder, with Kafka running and the topics created.
+
+### Record
+
+Add `--record <session>` to one or both programs, each in its own terminal. They can use the same session name:
+
+```powershell
+python chat_producer.py --record evening1
+```
+
+```powershell
+python viewer_poller.py --record evening1
+```
+
+Session names may contain letters, digits, `-` and `_`. The events are still published to Kafka and also saved, one JSON object per line, in `data/recordings/evening1/`:
+
+- `chat_messages.jsonl`: events of the `chat-messages` topic
+- `viewer_counts.jsonl`: events of the `viewer-counts` topic
+
+Stop with Ctrl+C. Using the same session name again continues the same files.
+
+Recordings are not committed: `data/recordings/` is in `.gitignore`.
+
+### Replay
+
+```powershell
+python replay.py --session evening1 --speed 10
+```
+
+- `--speed`: `1` (default, original timing), `10` or `50` times faster. Only the sending is faster. By default every event keeps its original `ts_ms`, so the time between events in the data does not change.
+- `--shift-to-now`: moves `ts_ms` and `started_at` so that the recording starts now.
+
+| Purpose | Command |
+|---|---|
+| Tests | `python replay.py --session evening1 --speed 10` (or `50`) |
+| Demo that looks live | `python replay.py --session evening1 --speed 1 --shift-to-now` |
+
+Use `--shift-to-now` only with `--speed 1`: at 10x or 50x, the event times would run ahead of the clock into the future.
+
+Every 10 seconds it prints the progress, and at the end how many events were sent and confirmed by Kafka.
+
+Do not replay into topics that are receiving live data: replayed events with old timestamps can fall behind the Spark watermark and be dropped as late.
 
 ## Running the Scala Project
 
