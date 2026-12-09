@@ -30,10 +30,13 @@ The system collects Twitch chat messages and stream metadata, processes data in 
 TwitchChatPulse/
 ├── producer/
 │   ├── tests/
-│   │   └── test_chat_events.py
+│   │   ├── test_chat_events.py
+│   │   └── test_viewer_events.py
 │   ├── chat_events.py
 │   ├── chat_producer.py
 │   ├── irc_parser.py
+│   ├── viewer_events.py
+│   ├── viewer_poller.py
 │   └── requirements.txt
 ├── dashboard/
 ├── mongodb/
@@ -436,6 +439,44 @@ Run the tests from the `producer` folder (no Kafka or Twitch needed):
 
 ```powershell
 python -m unittest discover tests
+```
+
+## Viewer Poller
+
+`producer/viewer_poller.py` asks the Twitch API every 60 seconds which channels are live and publishes one event per live channel to the `viewer-counts` topic (key = channel), in the "Viewer event" format described in "Data contracts". Offline channels produce no event. It runs as its own process, next to the chat producer.
+
+Unlike the chat producer, it needs Twitch credentials:
+
+1. Enable two-factor authentication on your Twitch account (Settings > Security and Privacy). Twitch requires it to register an app.
+
+2. Open the [Twitch developer console](https://dev.twitch.tv/console/apps) and click **Register Your Application**:
+   - **Name**: any unique name that does not contain the word "Twitch"
+   - **OAuth Redirect URLs**: `http://localhost` (required by the form, not used by the poller)
+   - **Category**: Analytics Tool
+   - **Client Type**: Confidential
+
+3. Open the app with **Manage**, copy the Client ID, click **New Secret**, and set these values in `.env` (project root):
+
+```dotenv
+TWITCH_CLIENT_ID=your_client_id
+TWITCH_CLIENT_SECRET=your_client_secret
+TWITCH_CHANNELS=channel1,channel2,channel3
+```
+
+`TWITCH_ACCESS_TOKEN` can stay empty: the poller gets its own token and renews it.
+
+4. Set up the virtual environment (see "Python Producer Setup"), start Kafka and create the topics (see "Kafka Topics"), then run from the `producer` folder:
+
+```powershell
+python viewer_poller.py
+```
+
+After every poll it prints one line with the number of live channels, events sent and errors. Stop it with Ctrl+C.
+
+Check the events in the topic (Ctrl+C to exit):
+
+```powershell
+docker exec -it twitch-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic viewer-counts --from-beginning
 ```
 
 ## Running the Scala Project
