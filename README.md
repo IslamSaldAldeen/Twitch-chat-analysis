@@ -29,6 +29,11 @@ The system collects Twitch chat messages and stream metadata, processes data in 
 ```text
 TwitchChatPulse/
 ├── producer/
+│   ├── tests/
+│   │   └── test_chat_events.py
+│   ├── chat_events.py
+│   ├── chat_producer.py
+│   ├── irc_parser.py
 │   └── requirements.txt
 ├── dashboard/
 ├── mongodb/
@@ -139,6 +144,7 @@ docker exec twitch-kafka /opt/kafka/bin/kafka-topics.sh --list --bootstrap-serve
 | `emotes` | string | Twitch emote ranges, e.g. `301108032:0-8` (third-party emotes appear only in `text`) |
 | `bits` | int | `0` unless the message is a cheer |
 | `is_first_msg` | boolean | first message ever from this user in this channel |
+| `notice` | string | `usernotice` only: the kind of notice, from Twitch's `msg-id` tag, e.g. `raid`, `sub`, `resub`, `subgift` |
 
 Fields that don't apply to a `type` are `null`. Every Scala job reads this with the same `StructType`,
 defined once in `src/main/scala/com/twitchchatpulse/common/Schemas.scala`.
@@ -402,9 +408,35 @@ MONGODB_URI=mongodb://localhost:27017
 MONGODB_DATABASE=twitch_chat_pulse
 ```
 
-Twitch credentials are required when running Twitch API or chat collection components.
+Twitch credentials are required when running Twitch API components.
 
 Never commit real credentials or API secrets.
+
+## Chat Producer
+
+`producer/chat_producer.py` reads live Twitch chat and publishes every event to the `chat-messages` topic (key = channel), in the "Chat event" format described in "Data contracts". It connects anonymously (read-only), so no Twitch credentials are needed.
+
+1. Set up the virtual environment as described in "Python Producer Setup".
+
+2. Set the channels in `.env` (project root), comma-separated, without `#`:
+
+```dotenv
+TWITCH_CHANNELS=channel1,channel2,channel3
+```
+
+3. Start Kafka and create the topics (see "Kafka Topics"), then run from the `producer` folder:
+
+```powershell
+python chat_producer.py
+```
+
+Every 10 seconds it prints a throughput line (events per type, skipped IRC commands, total sent, Kafka errors). It reconnects to Twitch automatically. Stop it with Ctrl+C; buffered messages are sent to Kafka before it exits.
+
+Run the tests from the `producer` folder (no Kafka or Twitch needed):
+
+```powershell
+python -m unittest discover tests
+```
 
 ## Running the Scala Project
 
