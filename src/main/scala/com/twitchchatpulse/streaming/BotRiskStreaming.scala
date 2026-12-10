@@ -253,7 +253,7 @@ object BotRiskStreaming {
           .option("idFieldList", "channel,window_start")
           .save()
       }
-      .option("checkpointLocation", "checkpoints/task5-bot-risk")
+      .option("checkpointLocation", "checkpoints/task5-bot-risk-v2")
       .start()
 
     spark.streams.awaitAnyTermination()
