@@ -29,8 +29,18 @@ The system collects Twitch chat messages and stream metadata, processes data in 
 ```text
 TwitchChatPulse/
 ├── producer/
+│   ├── tests/
+│   │   └── test_chat_events.py
+│   ├── chat_events.py
+│   ├── chat_producer.py
+│   ├── irc_parser.py
 │   └── requirements.txt
 ├── dashboard/
+├── mongodb/
+│   ├── requirements.txt
+│   ├── db.py
+│   ├── create_collections.py
+│   └── seed_fake_data.py
 ├── data/
 │   └── sample/
 ├── docs/
@@ -134,6 +144,7 @@ docker exec twitch-kafka /opt/kafka/bin/kafka-topics.sh --list --bootstrap-serve
 | `emotes` | string | Twitch emote ranges, e.g. `301108032:0-8` (third-party emotes appear only in `text`) |
 | `bits` | int | `0` unless the message is a cheer |
 | `is_first_msg` | boolean | first message ever from this user in this channel |
+| `notice` | string | `usernotice` only: the kind of notice, from Twitch's `msg-id` tag, e.g. `raid`, `sub`, `resub`, `subgift` |
 
 Fields that don't apply to a `type` are `null`. Every Scala job reads this with the same `StructType`,
 defined once in `src/main/scala/com/twitchchatpulse/common/Schemas.scala`.
@@ -334,6 +345,50 @@ Install the required dependencies:
 pip install -r requirements.txt
 ```
 
+## MongoDB Setup
+
+The scripts in `mongodb/` create the collections and indexes in the `twitch_chat_pulse` database and fill them with fake data, so the dashboard and the Spark jobs can be developed before real data exists. They read `MONGODB_URI` and `MONGODB_DATABASE` from `.env` (see [Configuration](#configuration)) and default to `mongodb://localhost:27017` and `twitch_chat_pulse`.
+
+MongoDB must be running (`docker compose up -d`). The commands below use the Windows `py` launcher; on other setups use `python` instead.
+
+Navigate to the mongodb directory, then create and activate a virtual environment:
+
+```powershell
+cd mongodb
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+Install the required dependencies:
+
+```powershell
+pip install -r requirements.txt
+```
+
+Create the collections and indexes (safe to run again):
+
+```powershell
+py create_collections.py
+```
+
+Insert fake data. Every fake document has the field `source: "fake"`:
+
+```powershell
+py seed_fake_data.py            # fake streams on fixed dates (late November 2026)
+py seed_fake_data.py --recent   # same data, but the streams end a few minutes ago
+py seed_fake_data.py --clear    # delete only the fake documents
+```
+
+The fake baselines use the categories `Just Chatting`, `Grand Theft Auto VI`, `Music` and `League of Legends`.
+
+Run `py seed_fake_data.py --clear` before real Spark jobs start writing, so fake and real documents never share a key. How Spark jobs must write to MongoDB (upserts, `idFieldList`) is explained in [docs/mongodb_writes.md](docs/mongodb_writes.md).
+
+Check the document counts:
+
+```powershell
+docker exec twitch-mongodb mongosh twitch_chat_pulse --quiet --eval "db.getCollectionNames().forEach(c => print(c, db[c].countDocuments()))"
+```
+
 ## Configuration
 
 Copy `.env.example` to `.env` and configure the required Twitch credentials and local settings.
@@ -353,9 +408,35 @@ MONGODB_URI=mongodb://localhost:27017
 MONGODB_DATABASE=twitch_chat_pulse
 ```
 
-Twitch credentials are required when running Twitch API or chat collection components.
+Twitch credentials are required when running Twitch API components.
 
 Never commit real credentials or API secrets.
+
+## Chat Producer
+
+`producer/chat_producer.py` reads live Twitch chat and publishes every event to the `chat-messages` topic (key = channel), in the "Chat event" format described in "Data contracts". It connects anonymously (read-only), so no Twitch credentials are needed.
+
+1. Set up the virtual environment as described in "Python Producer Setup".
+
+2. Set the channels in `.env` (project root), comma-separated, without `#`:
+
+```dotenv
+TWITCH_CHANNELS=channel1,channel2,channel3
+```
+
+3. Start Kafka and create the topics (see "Kafka Topics"), then run from the `producer` folder:
+
+```powershell
+python chat_producer.py
+```
+
+Every 10 seconds it prints a throughput line (events per type, skipped IRC commands, total sent, Kafka errors). It reconnects to Twitch automatically. Stop it with Ctrl+C; buffered messages are sent to Kafka before it exits.
+
+Run the tests from the `producer` folder (no Kafka or Twitch needed):
+
+```powershell
+python -m unittest discover tests
+```
 
 ## Running the Scala Project
 
