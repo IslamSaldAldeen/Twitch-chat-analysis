@@ -30,13 +30,26 @@ The system collects Twitch chat messages and stream metadata, processes data in 
 TwitchChatPulse/
 ├── producer/
 │   ├── tests/
-│   │   └── test_chat_events.py
+│   │   ├── test_chat_events.py
+│   │   ├── test_recorder.py
+│   │   ├── test_replay.py
+│   │   └── test_viewer_events.py
 │   ├── chat_events.py
 │   ├── chat_producer.py
 │   ├── irc_parser.py
+│   ├── recorder.py
+│   ├── replay.py
+│   ├── viewer_events.py
+│   ├── viewer_poller.py
 │   └── requirements.txt
 ├── dashboard/
+├── mongodb/
+│   ├── requirements.txt
+│   ├── db.py
+│   ├── create_collections.py
+│   └── seed_fake_data.py
 ├── data/
+│   ├── recordings/        (local only, not committed)
 │   └── sample/
 ├── docs/
 ├── src/
@@ -340,6 +353,50 @@ Install the required dependencies:
 pip install -r requirements.txt
 ```
 
+## MongoDB Setup
+
+The scripts in `mongodb/` create the collections and indexes in the `twitch_chat_pulse` database and fill them with fake data, so the dashboard and the Spark jobs can be developed before real data exists. They read `MONGODB_URI` and `MONGODB_DATABASE` from `.env` (see [Configuration](#configuration)) and default to `mongodb://localhost:27017` and `twitch_chat_pulse`.
+
+MongoDB must be running (`docker compose up -d`). The commands below use the Windows `py` launcher; on other setups use `python` instead.
+
+Navigate to the mongodb directory, then create and activate a virtual environment:
+
+```powershell
+cd mongodb
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+Install the required dependencies:
+
+```powershell
+pip install -r requirements.txt
+```
+
+Create the collections and indexes (safe to run again):
+
+```powershell
+py create_collections.py
+```
+
+Insert fake data. Every fake document has the field `source: "fake"`:
+
+```powershell
+py seed_fake_data.py            # fake streams on fixed dates (late November 2026)
+py seed_fake_data.py --recent   # same data, but the streams end a few minutes ago
+py seed_fake_data.py --clear    # delete only the fake documents
+```
+
+The fake baselines use the categories `Just Chatting`, `Grand Theft Auto VI`, `Music` and `League of Legends`.
+
+Run `py seed_fake_data.py --clear` before real Spark jobs start writing, so fake and real documents never share a key. How Spark jobs must write to MongoDB (upserts, `idFieldList`) is explained in [docs/mongodb_writes.md](docs/mongodb_writes.md).
+
+Check the document counts:
+
+```powershell
+docker exec twitch-mongodb mongosh twitch_chat_pulse --quiet --eval "db.getCollectionNames().forEach(c => print(c, db[c].countDocuments()))"
+```
+
 ## Configuration
 
 Copy `.env.example` to `.env` and configure the required Twitch credentials and local settings.
@@ -388,6 +445,94 @@ Run the tests from the `producer` folder (no Kafka or Twitch needed):
 ```powershell
 python -m unittest discover tests
 ```
+
+## Viewer Poller
+
+`producer/viewer_poller.py` asks the Twitch API every 60 seconds which channels are live and publishes one event per live channel to the `viewer-counts` topic (key = channel), in the "Viewer event" format described in "Data contracts". Offline channels produce no event. It runs as its own process, next to the chat producer.
+
+Unlike the chat producer, it needs Twitch credentials:
+
+1. Enable two-factor authentication on your Twitch account (Settings > Security and Privacy). Twitch requires it to register an app.
+
+2. Open the [Twitch developer console](https://dev.twitch.tv/console/apps) and click **Register Your Application**:
+   - **Name**: any unique name that does not contain the word "Twitch"
+   - **OAuth Redirect URLs**: `http://localhost` (required by the form, not used by the poller)
+   - **Category**: Analytics Tool
+   - **Client Type**: Confidential
+
+3. Open the app with **Manage**, copy the Client ID, click **New Secret**, and set these values in `.env` (project root):
+
+```dotenv
+TWITCH_CLIENT_ID=your_client_id
+TWITCH_CLIENT_SECRET=your_client_secret
+TWITCH_CHANNELS=channel1,channel2,channel3
+```
+
+`TWITCH_ACCESS_TOKEN` can stay empty: the poller gets its own token and renews it.
+
+4. Set up the virtual environment (see "Python Producer Setup"), start Kafka and create the topics (see "Kafka Topics"), then run from the `producer` folder:
+
+```powershell
+python viewer_poller.py
+```
+
+After every poll it prints one line with the number of live channels, events sent and errors. Stop it with Ctrl+C.
+
+Check the events in the topic (Ctrl+C to exit):
+
+```powershell
+docker exec -it twitch-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic viewer-counts --from-beginning
+```
+
+## Recording and Replay
+
+Record live events to files once, then replay them into Kafka as often as needed, without live streams or Twitch credentials. Run all commands from the `producer` folder, with Kafka running and the topics created.
+
+### Record
+
+Add `--record <session>` to one or both programs, each in its own terminal. They can use the same session name:
+
+```powershell
+python chat_producer.py --record evening1
+```
+
+```powershell
+python viewer_poller.py --record evening1
+```
+
+Session names may contain letters, digits, `-` and `_`. The events are still published to Kafka and also saved, one JSON object per line, in `data/recordings/evening1/`:
+
+- `chat_messages.jsonl`: events of the `chat-messages` topic
+- `viewer_counts.jsonl`: events of the `viewer-counts` topic
+
+Stop with Ctrl+C. Using the same session name again continues the same files.
+
+Recordings are not committed: `data/recordings/` is in `.gitignore`.
+
+### Replay
+
+```powershell
+python replay.py --session evening1 --speed 10
+```
+
+- `--session`: a recording in `data/recordings/`.
+- `--path`: any other folder, instead of `--session`, e.g. `../data/sample`.
+- `--speed`: `1` (default, original timing), `10` or `50` times faster. Only the sending is faster. By default every event keeps its original `ts_ms`, so the time between events in the data does not change.
+- `--shift-to-now`: moves `ts_ms` and `started_at` so that the recording starts now.
+
+| Purpose | Command |
+|---|---|
+| Tests | `python replay.py --session evening1 --speed 10` (or `50`) |
+| Tests without your own recording | `python replay.py --path ../data/sample --speed 10` |
+| Demo that looks live | `python replay.py --session evening1 --speed 1 --shift-to-now` |
+
+Use `--shift-to-now` only with `--speed 1`: at 10x or 50x, the event times would run ahead of the clock into the future.
+
+`data/sample/` contains about 5 minutes of real chat and viewer counts from two channels, with the users anonymized. Its files are named `chat_sample.jsonl` and `viewer_counts_sample.jsonl`; replay looks for these names when a folder has no `chat_messages.jsonl` or `viewer_counts.jsonl`.
+
+Every 10 seconds it prints the progress, and at the end how many events were sent and confirmed by Kafka.
+
+Do not replay into topics that are receiving live data: replayed events with old timestamps can fall behind the Spark watermark and be dropped as late.
 
 ## Running the Scala Project
 
