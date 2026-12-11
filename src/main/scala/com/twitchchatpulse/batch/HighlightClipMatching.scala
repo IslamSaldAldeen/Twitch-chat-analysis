@@ -10,7 +10,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
   */
 object HighlightClipMatching {
 
-  /** Largest distance in seconds between a highlight and a clip that still counts as a match. */
+  /** A highlight matches a clip up to this many seconds before its start or after its end. */
   val MatchSeconds = 30
 
   /** @param highlights one row per highlight: the input columns, plus matched_clip and clip_url
@@ -30,33 +30,44 @@ object HighlightClipMatching {
     highlights.drop("matched_clip", "clip_url").createOrReplaceTempView("highlights")
     clips.createOrReplaceTempView("clips")
 
+    // A clip covers [clip_start, clip_start + duration_s]. clip_start is vod_offset_s, in seconds
+    // from the stream start. If that is missing, clip_start is about created_at - duration_s, in
+    // clock time, and the highlight's position is then its window_start instead of its offset_s.
+    // Both cases use the same rule: a highlight matches if it is inside the clip or at most
+    // MatchSeconds before its start or after its end. The distance is 0 inside the clip, and
+    // otherwise the distance to the nearest edge.
     // Highlights without a clip stay in the result (left join), with a null clip.
-    // vod_offset_s is where the clip starts. Without it, the clip covers about
-    // [created_at - duration_s, created_at], and its distance is measured from that start.
     val pairs = spark.sql(
-      s"""SELECT h.*,
+      s"""WITH clip_starts AS (
+         |  SELECT clip_id, channel, stream_id, url,
+         |         vod_offset_s IS NOT NULL AS has_offset,
+         |         COALESCE(duration_s, 0)  AS duration_s,
+         |         COALESCE(vod_offset_s,
+         |                  unix_millis(created_at) / 1000D - COALESCE(duration_s, 0)) AS clip_start
+         |  FROM clips
+         |),
+         |clip_spans AS (
+         |  SELECT *, clip_start + duration_s AS clip_end
+         |  FROM clip_starts
+         |),
+         |positions AS (
+         |  SELECT *, unix_millis(window_start) / 1000D AS clock_s
+         |  FROM highlights
+         |)
+         |SELECT h.*,
          |       c.clip_id AS near_clip_id,
          |       c.url     AS near_clip_url,
-         |       CASE WHEN c.vod_offset_s IS NOT NULL
-         |            THEN ABS(h.offset_s - c.vod_offset_s)
-         |            ELSE ABS(unix_millis(h.window_start) / 1000D
-         |                     - (unix_millis(c.created_at) / 1000D - c.duration_s))
-         |       END AS distance_s
-         |FROM highlights h
-         |LEFT JOIN clips c
+         |       GREATEST(c.clip_start - IF(c.has_offset, h.offset_s, h.clock_s),
+         |                IF(c.has_offset, h.offset_s, h.clock_s) - c.clip_end,
+         |                0) AS distance_s
+         |FROM positions h
+         |LEFT JOIN clip_spans c
          |  ON  h.channel = c.channel
          |  AND h.stream_id = c.stream_id
-         |  AND (
-         |    (c.vod_offset_s IS NOT NULL
-         |      AND h.offset_s BETWEEN c.vod_offset_s - $MatchSeconds
-         |                         AND c.vod_offset_s + $MatchSeconds)
-         |    OR
-         |    (c.vod_offset_s IS NULL
-         |      AND unix_millis(h.window_start) / 1000D
-         |          BETWEEN unix_millis(c.created_at) / 1000D - c.duration_s - $MatchSeconds
-         |              AND unix_millis(c.created_at) / 1000D + $MatchSeconds)
-         |  )
+         |  AND IF(c.has_offset, h.offset_s, h.clock_s)
+         |      BETWEEN c.clip_start - $MatchSeconds AND c.clip_end + $MatchSeconds
          |""".stripMargin)
+      .drop("clock_s")
 
     pairs.explain()
     pairs.createOrReplaceTempView("highlight_clip_pairs")
