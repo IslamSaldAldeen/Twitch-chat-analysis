@@ -1,6 +1,5 @@
 package com.twitchchatpulse.batch
 
-import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 
@@ -47,34 +46,13 @@ object BaselinesJob {
 
     // ===== 1. Settings =====
 
-    val mode = args.headOption.getOrElse("real")
-    require(Set("real", "fake").contains(mode), s"Unknown data mode '$mode', use real or fake")
-
-    val mongoUri = sys.env.getOrElse("MONGODB_URI", "mongodb://localhost:27017")
-    val mongoDatabase = sys.env.getOrElse("MONGODB_DATABASE", "twitch_chat_pulse")
-
-    val spark = SparkSession.builder()
-      .appName("TwitchChatPulse Baselines")
-      .master("local[*]")
-      .config("spark.mongodb.connection.uri", mongoUri)
-      .config("spark.mongodb.database", mongoDatabase)
-      .getOrCreate()
-
-    spark.sparkContext.setLogLevel("WARN")
-
-    def readCollection(name: String, schema: StructType): DataFrame =
-      spark.read
-        .format("mongodb")
-        .option("spark.mongodb.collection", name)
-        .schema(schema)
-        .load()
+    val mode = MongoHelper.dataMode(args)
+    val spark = MongoHelper.createSession("TwitchChatPulse Baselines")
 
     // ===== 2. Read and clean bot_risk =====
 
-    val sourceFilter = if (mode == "fake") col("source") === "fake" else col("source").isNull
-
-    val windows = readCollection("bot_risk", botRiskSchema)
-      .filter(sourceFilter)
+    val windows = MongoHelper.read(spark, "bot_risk", botRiskSchema)
+      .filter(MongoHelper.sourceFilter(mode))
       .filter(col("category").isNotNull && col("viewers") > 0 && col("chatters_per_1k").isNotNull)
       .withColumn("size_bucket",
         when(col("viewers") < 1000, "<1k")
@@ -123,8 +101,8 @@ object BaselinesJob {
     // Fake and real baselines share the same key, so a fake result must never replace a real one.
     val results =
       if (mode == "fake") {
-        val realKeys = readCollection("baselines", baselineKeySchema)
-          .filter(col("source").isNull)
+        val realKeys = MongoHelper.read(spark, "baselines", baselineKeySchema)
+          .filter(MongoHelper.sourceFilter("real"))
           .select("category", "size_bucket")
         computed
           .join(realKeys, Seq("category", "size_bucket"), "left_anti")
@@ -134,14 +112,7 @@ object BaselinesJob {
     // Cached, so the table printed below is exactly what was written.
     results.cache()
 
-    results.write
-      .format("mongodb")
-      .mode("append")
-      .option("spark.mongodb.collection", "baselines")
-      .option("operationType", "replace")
-      .option("idFieldList", "category,size_bucket")
-      .option("upsertDocument", "true")
-      .save()
+    MongoHelper.write(results, "baselines", "replace", "category,size_bucket")
 
     // ===== 6. Results =====
 
