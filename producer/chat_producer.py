@@ -23,6 +23,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from kafka import KafkaProducer
+from kafka.errors import KafkaError
 
 from chat_events import to_chat_event
 from irc_parser import parse_line
@@ -189,10 +190,15 @@ def main() -> None:
         except OSError as exc:
             raise SystemExit(f"Cannot open the recording file: {exc}") from None
 
-    producer = KafkaProducer(
-        bootstrap_servers=servers.split(","),
-        linger_ms=50,                  # small delay so messages are sent in batches
-    )
+    try:
+        producer = KafkaProducer(
+            bootstrap_servers=servers.split(","),
+            linger_ms=50,              # small delay so messages are sent in batches
+        )
+    except KafkaError:
+        if recorder:
+            recorder.close()           # opened above, so close it before stopping
+        raise SystemExit(f"Kafka is not reachable at {servers}. Is Docker running?") from None
     log(f"[kafka] producer ready, topic {TOPIC} on {servers}")
 
     stats = Stats()
