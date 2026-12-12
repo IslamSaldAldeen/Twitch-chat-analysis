@@ -31,12 +31,14 @@ TwitchChatPulse/
 ├── producer/
 │   ├── tests/
 │   │   ├── test_chat_events.py
+│   │   ├── test_fetch_clips.py
 │   │   ├── test_inject_bots.py
 │   │   ├── test_recorder.py
 │   │   ├── test_replay.py
 │   │   └── test_viewer_events.py
 │   ├── chat_events.py
 │   ├── chat_producer.py
+│   ├── fetch_clips.py
 │   ├── inject_bots.py
 │   ├── irc_parser.py
 │   ├── recorder.py
@@ -583,6 +585,35 @@ python replay.py --session evening1_bots --speed 10
 ```
 
 Do not use `--shift-to-now` when comparing the results with `ground_truth.json`: it changes the event times, but the file keeps the original ones. As with every replay, do not send it into topics that are receiving live data.
+
+## Twitch Clips
+
+`producer/fetch_clips.py` gets the clips that viewers made during a recording. A clip marks a moment viewers found worth keeping, so the clips are the answer key for highlight detection. Run it after the recording, from the `producer` folder. It needs `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET` in `.env`, but not Kafka:
+
+```powershell
+python fetch_clips.py --session evening1
+python fetch_clips.py --session evening1 --no-mongo     # only the file, MongoDB not needed
+```
+
+| Option | Meaning |
+|---|---|
+| `--session` or `--path` | the recording, as in replay |
+| `--no-mongo` | write only `clips.jsonl` |
+
+How it works:
+
+1. From `viewer_counts.jsonl` it takes each stream (`channel`, `stream_id`) and the first and last time it was polled. Channels without viewer events are not included.
+2. For each stream it asks the Twitch API for the clips created in that time. Twitch cuts the times to whole minutes, so the end is rounded up to the next minute. Long streams are asked in 1-hour parts, because Twitch returns at most about 1000 clips per request.
+3. It writes all clips to `clips.jsonl` in the recording folder, one JSON object per line in the `clips` format (see "Data contracts"), with `created_at` as text. The file is replaced on every run.
+4. It upserts them into the MongoDB collection `clips` by `clip_id`, so running it again updates the clips instead of adding them twice. Run `create_collections.py` once before, for the unique index.
+
+Notes:
+
+- `clips.jsonl` lets teammates use the clips without a Twitch app: share it together with the recording.
+- `vod_offset_s` is the position in the stream's video (VOD). It is `null` until Twitch has created the VOD, often for some minutes after the clip, and stays `null` if the streamer keeps no VODs. Running the script again later fills it in.
+- `view_count` is the number when the script ran.
+- If a Twitch request fails, nothing is written and an older `clips.jsonl` stays unchanged.
+- Bot injection does not change the stream times, so a recording and its `_bots` copy have the same clips.
 
 ## Running the Scala Project
 
