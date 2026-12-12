@@ -16,10 +16,11 @@ object BotRiskStreaming {
       .getOrCreate()
 
     spark.sparkContext.setLogLevel("WARN")
+    spark.conf.set("spark.sql.shuffle.partitions", "8")
 
     val baselineDF = spark.read
       .format("mongodb")
-      .option("connection.uri", "mongodb://localhost:27017/")
+      .option("connection.uri", "mongodb://127.0.0.1:27017/")
       .option("database", "twitch_chat_pulse")
       .option("collection", "baselines")
       .load()
@@ -242,18 +243,41 @@ object BotRiskStreaming {
       .outputMode("append")
       .foreachBatch { (batchDF: DataFrame, batchId: Long) =>
 
-        batchDF.write
-          .format("mongodb")
-          .mode("append")
-          .option("connection.uri", "mongodb://localhost:27017/")
-          .option("database", "twitch_chat_pulse")
-          .option("collection", "bot_risk")
-          .option("operationType", "replace")
-          .option("upsertDocument", "true")
-          .option("idFieldList", "channel,window_start")
-          .save()
+        batchDF.persist()
+
+        try {
+          val rows = batchDF.count()
+
+          println(s"========== TASK 5 BATCH $batchId ==========")
+          println(s"Joined results count: $rows")
+          batchDF.show(10, false)
+
+          if (rows > 0) {
+
+            println("Channels in this batch:")
+            batchDF.select("channel").distinct().show(false)
+
+            batchDF.write
+              .format("mongodb")
+              .mode("append")
+              .option("connection.uri", "mongodb://127.0.0.1:27017/")
+              .option("database", "twitch_chat_pulse")
+              .option("collection", "bot_risk")
+              .option("operationType", "replace")
+              .option("idFieldList", "channel,window_start")
+              .option("upsertDocument", "true")
+              .save()
+
+            println(
+              s"Batch $batchId successfully written to MongoDB using Spark Connector."
+            )
+          }
+
+        } finally {
+          batchDF.unpersist()
+        }
       }
-      .option("checkpointLocation", "checkpoints/task5-bot-risk-v2")
+      .option("checkpointLocation", "checkpoints/task5-bot-risk-v9")
       .start()
 
     spark.streams.awaitAnyTermination()
