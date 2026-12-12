@@ -1,6 +1,6 @@
 package com.twitchchatpulse.pds
 
-import org.apache.spark.ml.feature.{HashingTF, MinHashLSH}
+import org.apache.spark.ml.feature.{HashingTF, MinHashLSH, MinHashLSHModel}
 import org.apache.spark.sql.{DataFrame, Dataset}
 import org.apache.spark.sql.functions._
 
@@ -124,7 +124,26 @@ object SpamClusters {
     val spark = texts.sparkSession
     import spark.implicits._
 
-    // The join below compares all rows with each other. With the channel and window inside
+    val (model, features) = lshFeatures(texts, numHashTables)
+    // The join keeps distances strictly below its limit; the small extra also keeps "equal"
+    val maxDistance = 1 - threshold + 1e-9
+    model.approxSimilarityJoin(features, features, maxDistance, "distance")
+      .filter(col("datasetA.channel") === col("datasetB.channel") &&
+        col("datasetA.window_start") === col("datasetB.window_start") &&
+        col("datasetA.norm") < col("datasetB.norm"))   // every pair once, no text with itself
+      .select(
+        col("datasetA.channel").as("channel"),
+        col("datasetA.window_start").as("window_start"),
+        col("datasetA.window_end").as("window_end"),
+        col("datasetA.norm").as("a"),
+        col("datasetB.norm").as("b"),
+        (lit(1.0) - col("distance")).as("jaccard"))
+      .as[TextPair]
+  }
+
+  /** The 3-gram vectors of the texts and the fitted MinHash model (also used by the benchmark). */
+  def lshFeatures(texts: Dataset[TextPosts], numHashTables: Int): (MinHashLSHModel, DataFrame) = {
+    // The join in similarPairs compares all rows with each other. With the channel and window inside
     // every 3-gram, texts of different windows have nothing in common and are not compared.
     val taggedGrams = udf { (channel: String, start: Timestamp, norm: String) =>
       grams(norm).toSeq.map(gram => s"$channel|${start.getTime}|$gram")
@@ -140,21 +159,7 @@ object SpamClusters {
       .setInputCol("features").setOutputCol("hashes")
       .setNumHashTables(numHashTables).setSeed(HashSeed)
       .fit(features)
-
-    // The join keeps distances strictly below its limit; the small extra also keeps "equal"
-    val maxDistance = 1 - threshold + 1e-9
-    model.approxSimilarityJoin(features, features, maxDistance, "distance")
-      .filter(col("datasetA.channel") === col("datasetB.channel") &&
-        col("datasetA.window_start") === col("datasetB.window_start") &&
-        col("datasetA.norm") < col("datasetB.norm"))   // every pair once, no text with itself
-      .select(
-        col("datasetA.channel").as("channel"),
-        col("datasetA.window_start").as("window_start"),
-        col("datasetA.window_end").as("window_end"),
-        col("datasetA.norm").as("a"),
-        col("datasetB.norm").as("b"),
-        (lit(1.0) - col("distance")).as("jaccard"))
-      .as[TextPair]
+    (model, features)
   }
 
   /** Builds the clusters of every window from its texts and the similar pairs. */
