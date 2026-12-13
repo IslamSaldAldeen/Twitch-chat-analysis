@@ -31,11 +31,15 @@ TwitchChatPulse/
 ├── producer/
 │   ├── tests/
 │   │   ├── test_chat_events.py
+│   │   ├── test_fetch_clips.py
+│   │   ├── test_inject_bots.py
 │   │   ├── test_recorder.py
 │   │   ├── test_replay.py
 │   │   └── test_viewer_events.py
 │   ├── chat_events.py
 │   ├── chat_producer.py
+│   ├── fetch_clips.py
+│   ├── inject_bots.py
 │   ├── irc_parser.py
 │   ├── recorder.py
 │   ├── replay.py
@@ -53,16 +57,21 @@ TwitchChatPulse/
 │   └── sample/
 ├── docs/
 ├── src/
-│   └── main/
-│       ├── resources/
-│       │   └── log4j2.properties
+│   ├── main/
+│   │   ├── resources/
+│   │   │   └── log4j2.properties
+│   │   └── scala/
+│   │       └── com/
+│   │           └── twitchchatpulse/
+│   │               ├── batch/
+│   │               ├── common/
+│   │               ├── pds/
+│   │               └── streaming/
+│   └── test/
 │       └── scala/
 │           └── com/
 │               └── twitchchatpulse/
-│                   ├── batch/
-│                   ├── common/
-│                   ├── pds/
-│                   └── streaming/
+│                   └── pds/
 ├── .env.example
 ├── .gitignore
 ├── docker-compose.yml
@@ -534,6 +543,83 @@ Every 10 seconds it prints the progress, and at the end how many events were sen
 
 Do not replay into topics that are receiving live data: replayed events with old timestamps can fall behind the Spark watermark and be dropped as late.
 
+## Bot Injection
+
+`producer/inject_bots.py` copies a recording and adds fake bot activity to the copy. Because we know exactly what was added, we can measure how well the bot and spam detection finds it. It makes two independent changes, each in one channel and one time window:
+
+- **Chat spam bots**: fake accounts that all post the same message at a steady rate. About half of the messages are identical, the rest slightly changed.
+- **View bots**: the viewer counts are multiplied, without any extra chat.
+
+Run it from the `producer` folder. Kafka is not needed, and the original recording is never changed:
+
+```powershell
+python inject_bots.py --session evening1 --out evening1_bots
+```
+
+This writes a new session to `data/recordings/evening1_bots/`: `chat_messages.jsonl`, `viewer_counts.jsonl` and `ground_truth.json`. It stops if that session already exists.
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--session` or `--path` | the recording to copy, as in replay | required |
+| `--out` | name of the new session | required |
+| `--seed` | the same seed gives the same result | `1` |
+| `--spam-channel`, `--view-channel` | where to inject | busiest chat that is live in both windows |
+| `--spam-start`, `--view-start` | time after the recording start, e.g. `90s`, `30m`, `1h30m` | at 25% and 60% of the recording |
+| `--spam-duration`, `--view-duration` | length of the window | 20% of the recording, at most `10m` |
+| `--bots` | number of fake accounts | `50` |
+| `--interval` | each bot posts once per interval | `20s` |
+| `--factor` | viewer counts are multiplied by this | `3` |
+
+Spam raises the number of chatters per viewer and view bots lower it. Keep the two windows apart in the same channel (as the defaults do), or the effects can hide each other.
+
+### Ground truth
+
+`ground_truth.json` contains the source recording, the seed, all parameters, the number of lines written, and one entry per injection:
+
+| `kind` | Fields |
+|---|---|
+| `chat_spam` | `channel`, `start_ts_ms`, `end_ts_ms`, `messages`, `identical_messages`, `near_identical_messages`, `bot_user_ids` |
+| `view_bots` | `channel`, `start_ts_ms`, `end_ts_ms`, `factor`, `changed_events` |
+
+A window includes `start_ts_ms` but not `end_ts_ms`.
+
+### Replay the result
+
+```powershell
+python replay.py --session evening1_bots --speed 10
+```
+
+Do not use `--shift-to-now` when comparing the results with `ground_truth.json`: it changes the event times, but the file keeps the original ones. As with every replay, do not send it into topics that are receiving live data.
+
+## Twitch Clips
+
+`producer/fetch_clips.py` gets the clips that viewers made during a recording. A clip marks a moment viewers found worth keeping, so the clips are the answer key for highlight detection. Run it after the recording, from the `producer` folder. It needs `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET` in `.env`, but not Kafka:
+
+```powershell
+python fetch_clips.py --session evening1
+python fetch_clips.py --session evening1 --no-mongo     # only the file, MongoDB not needed
+```
+
+| Option | Meaning |
+|---|---|
+| `--session` or `--path` | the recording, as in replay |
+| `--no-mongo` | write only `clips.jsonl` |
+
+How it works:
+
+1. From `viewer_counts.jsonl` it takes each stream (`channel`, `stream_id`) and the first and last time it was polled. Channels without viewer events are not included.
+2. For each stream it asks the Twitch API for the clips created in that time. Twitch cuts the times to whole minutes, so the end is rounded up to the next minute. Long streams are asked in 1-hour parts, because Twitch returns at most about 1000 clips per request.
+3. It writes all clips to `clips.jsonl` in the recording folder, one JSON object per line in the `clips` format (see "Data contracts"), with `created_at` as text. The file is replaced on every run.
+4. It upserts them into the MongoDB collection `clips` by `clip_id`, so running it again updates the clips instead of adding them twice. Run `create_collections.py` once before, for the unique index.
+
+Notes:
+
+- `clips.jsonl` lets teammates use the clips without a Twitch app: share it together with the recording.
+- `vod_offset_s` is the position in the stream's video (VOD). It is `null` until Twitch has created the VOD, often for some minutes after the clip, and stays `null` if the streamer keeps no VODs. Running the script again later fills it in.
+- `view_count` is the number when the script ran.
+- If a Twitch request fails, nothing is written and an older `clips.jsonl` stays unchanged.
+- Bot injection does not change the stream times, so a recording and its `_bots` copy have the same clips.
+
 ## Running the Scala Project
 
 Compile the project:
@@ -599,6 +685,198 @@ If you change javaOptions in build.sbt, update this line too.
 ### Windows Note
 
 Spark checkpoints need Hadoop's Windows binaries. Set `HADOOP_HOME` to a folder whose `bin` folder contains `winutils.exe` and `hadoop.dll`, and add `%HADOOP_HOME%\bin` to `PATH`.
+
+## Spam Clusters (MinHash LSH)
+
+Finds groups of accounts that post nearly the same text in the same channel and window. The shared code is in `pds/SpamClusters.scala`:
+
+1. Normalize the text (lowercase, single spaces). Texts under 3 characters are skipped.
+2. Group the messages of each channel into 5-minute windows. Identical texts are compared only once.
+3. Turn each text into its set of character 3-grams.
+4. MinHash LSH finds the pairs with Jaccard similarity of at least 0.7. Pairs of the same account do not count.
+5. Linked texts form a cluster (connected components). Clusters with fewer than 3 accounts are dropped.
+6. Each cluster gets a `kind`: `suspicious` or `crowd_reaction` (see the table below).
+
+### Streaming job
+
+Before the first run, create the collections (`python create_collections.py` in `mongodb/`) and remove fake data (`python seed_fake_data.py --clear`).
+
+```bash
+sbt "runMain com.twitchchatpulse.streaming.SpamClustersStreaming"
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--checkpoint` | `checkpoints/spam-clusters` | progress folder |
+| `--starting-offsets` | `latest` | `earliest` reads all of Kafka; only used with a new checkpoint |
+| `--hash-tables` | `5` | MinHash hash tables |
+| `--min-accounts` | `3` | smallest cluster |
+
+Environment variables: `KAFKA_BOOTSTRAP_SERVERS`, `MONGODB_URI`, `MONGODB_DATABASE`.
+
+- Each finished window is written to `spam_clusters` with an upsert on `channel, window_start, cluster_id`, so repeated windows never create duplicates.
+- A window is written when the watermark passes its end, that is after newer messages arrive. The last window of a replay stays open.
+- To replay a recording again, use a new `--checkpoint` folder. With the old one, all its messages count as late and are dropped.
+- Old clusters are never deleted. After changing a parameter, clear the collection: `db.spam_clusters.deleteMany({})`.
+
+Test with a recording: start the job, wait until `checkpoints/<folder>/offsets/0` exists, then run `python replay.py --session live2h_bots --speed 10`. Expected: about 1600 clusters, 3 of them `suspicious` (hasanabi, the three windows of the injected spam, 50 bot accounts each).
+
+### Parameters
+
+| Parameter | Value | Why |
+|---|---|---|
+| Window | 5 minutes | `spam_clusters` contract; long enough for bots that post every 20 s |
+| Watermark | 30 seconds | chat events arrive almost in order; keeps the output delay short |
+| Text features | character 3-grams | small changes (an extra letter or emote) keep most 3-grams |
+| Similarity | Jaccard ≥ 0.7 | groups slightly changed copies, keeps different sentences apart |
+| Hash tables | 5 | pair recall 0.9998 (1 table: 0.894); more tables cost time and give little |
+| `suspicious` | ≥ 5 accounts, ≥ 70% new accounts, text ≥ 15 characters | new account: first message in the channel or no badges |
+
+The 15-character rule was added after looking at `live2h_bots`: without it, 3 short crowd reactions (at most 9 characters) were marked suspicious. On `test10_bots`, a different recording, the rule gives no false positive either.
+
+Checks of the shared code (52 checks, no Kafka or MongoDB):
+
+```bash
+sbt "Test/runMain com.twitchchatpulse.pds.SpamClustersCheck"
+```
+
+### Benchmark
+
+`pds/SpamLshBenchmark.scala` compares LSH with an exact all-pairs Jaccard on recordings (files only, no Kafka):
+
+```bash
+sbt "runMain com.twitchchatpulse.pds.SpamLshBenchmark data/recordings/live2h_bots data/recordings/test10_bots"
+```
+
+| Option | Default |
+|---|---|
+| `--hash-tables` | `1,3,5,10` |
+| `--scaling-minutes` (per channel) | `1,5,15,30,60,120` |
+| `--cross-channel-minutes` (all channels in one window) | `1,5,15,30,60`, or `none` |
+| `--no-write` | insert nothing into MongoDB |
+
+The run takes about 20 minutes. The rows are saved to `target/lsh-benchmark/rows-<time>.jsonl`, then inserted into `pds_benchmarks` (58 rows for the two recordings). Exact is split into blocks of about 2000 texts, so it uses all cores like LSH. Times are single runs after a warm-up. Memory is estimated: exact holds the 3-gram sets, LSH the MinHash values.
+
+Results on `live2h_bots` (5-minute windows, about 70,000 distinct texts):
+
+| Hash tables | Pair recall | LSH time | LSH memory |
+|---|---|---|---|
+| 1 | 0.894 | 6.7 s | 4.5 MB |
+| 3 | 0.995 | 10.3 s | 10.6 MB |
+| 5 | 0.9998 | 17.1 s | 16.8 MB |
+| 10 | 1.000 | 33.5 s | 31.9 MB |
+| exact | 1 | 3.5 s | 101.9 MB |
+
+Scaling (5 hash tables). Compared pairs = all pairs the exact method checks. Candidate share = pairs LSH has to check / compared pairs.
+
+| Windows | Compared pairs | Exact | LSH | Candidate share |
+|---|---|---|---|---|
+| per channel, 1 min | 6.0 M | 2.0 s | 12.0 s | 9.5% |
+| per channel, 5 min | 25.2 M | 3.5 s | 17.1 s | 8.3% |
+| per channel, 15 min | 66.8 M | 13.4 s | 32.1 s | 8.1% |
+| per channel, 30 min | 119 M | 19.0 s | 61.3 s | 8.4% |
+| per channel, 60 min | 213 M | 23.3 s | 78.6 s | 7.8% |
+| per channel, 120 min | 267 M | 26.7 s | 107.6 s | 8.3% |
+| all channels, 1 min | 21.5 M | 3.1 s | 12.4 s | 5.6% |
+| all channels, 5 min | 94.5 M | 11.3 s | 27.2 s | 5.1% |
+| all channels, 15 min | 259 M | 27.0 s | 51.2 s | 4.9% |
+| all channels, 30 min | 461 M | 37.8 s | 121.7 s | 5.1% |
+| all channels, 60 min | 821 M | 86.9 s | 225.0 s | 5.4% |
+
+Fitted growth (time = c · pairs^b): per channel exact b = 0.73, LSH b = 0.59; all channels exact b = 0.88, LSH b = 0.79. The lines would meet only at about 0.9 and 6.5 trillion compared pairs, far beyond any real chat window. All channels at 120 minutes took more than 15 minutes and is not in the default.
+
+Detection against `ground_truth.json` (5-minute windows, 5 hash tables):
+
+| Recording | Bots found | Precision / recall / F1 | Spam minutes flagged | Flagged minutes outside the spam |
+|---|---|---|---|---|
+| `live2h_bots` | 50 of 50 | 1.000 / 1.000 / 1.000 | 100% | 5.0 |
+| `test10_bots` | 50 of 50 | 1.000 / 1.000 / 1.000 | 100% | 7.7 |
+
+Exact pairs give the same detection. The minutes outside come from the 5-minute windows: the spam starts and ends inside a window.
+
+Conclusion: on this data, exact all-pairs is 2–6 times faster than Spark's MinHash LSH, while LSH uses 6–8 times less memory with near-perfect recall. LSH does not get ahead because its candidate share stays at 5–9%. Short chat texts have few 3-grams, so many texts share MinHash values and land in the same buckets, and each candidate check in Spark costs much more than one exact comparison.
+
+### Troubleshooting
+
+| Problem | Cause |
+|---|---|
+| Spark or Python writes succeed, but the Docker MongoDB stays empty | A local Windows MongoDB service also listens on `localhost:27017` and gets the connections. Stop it and set it to Manual (`services.msc`, service "MongoDB"). |
+| `late messages dropped` | the checkpoint has already seen later times; use a new checkpoint folder |
+| No `[spam]` lines during a replay | the replay started before the job was ready, or the window is still open |
+
+## Distinct Chatters (HyperLogLog)
+
+The bot-risk job counts distinct chatters per channel per 1-minute window with `approx_count_distinct(user_id)`, which uses Spark's default rsd of 0.05 (`chatters_hll` in `bot_risk`). `pds/HllBenchmark.scala` compares it with exact counting on recordings (files only, no Kafka). Messages are filtered like the bot-risk job: `type = "message"` with a channel and a user_id, with or without text.
+
+```bash
+sbt "runMain com.twitchchatpulse.pds.HllBenchmark data/recordings/live2h_bots data/recordings/test10_bots"
+sbt "Test/runMain com.twitchchatpulse.pds.HllCheck"   # checks on small data with known answers
+```
+
+| Option | Default |
+|---|---|
+| `--rsd` | `0.01,0.02,0.05,0.1` |
+| `--scaling-minutes` (per channel) | `1,5,15,60` |
+| `--no-write` | insert nothing into MongoDB |
+
+The rows are saved to `target/hll-benchmark/rows-<time>.jsonl`, then inserted into `pds_benchmarks` with `structure = "hll"` (170 rows for the two recordings). Windows longer than the recording are skipped. Relative error = |estimate − exact| / exact per window. Times are single runs after one warm-up, so they vary between runs. Memory: HLL sketches as Spark sizes them (`approx_count_distinct`) or as stored (`hll_sketch_agg`, `octet_length`); exact sets as `java.util.HashSet` estimated with `SizeEstimator`. `pds/BenchmarkIO.scala` holds the code both benchmarks share (reading recordings, saving and inserting rows).
+
+### Accuracy per rsd
+
+`live2h_bots`, 1-minute windows per channel (1,434 windows, at most 474 chatters). rsd is one standard deviation, so about 68% of the windows are expected within rsd and 95% within 2·rsd; Spark rounds the number of registers up, so its true rsd is a bit lower.
+
+| rsd | true rsd | sketch | mean error | p95 error | max error | within rsd | within 2·rsd | memory, all windows | time |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.01 | 0.81% | 13.1 KB | 0.13% | 0.79% | 7.1% | 96.3% | 98.7% | 18.8 MB | 1.81 s |
+| 0.02 | 1.63% | 3.3 KB | 0.30% | 1.75% | 7.1% | 96.4% | 99.5% | 4.7 MB | 0.65 s |
+| 0.05 | 4.60% | 416 B | 1.41% | 6.25% | 33.3% | 91.9% | 99.2% | 0.60 MB | 0.30 s |
+| 0.10 | 9.19% | 104 B | 3.78% | 12.8% | 33.3% | 89.2% | 99.0% | 0.15 MB | 0.25 s |
+| exact | | | 0 | 0 | 0 | | | 6.3 MB | 1.25 s |
+
+`test10_bots` (146 windows) gives the same picture: at rsd 0.05 a mean error of 1.5%, p95 5.6%, 94% within rsd and 100% within 2·rsd.
+
+The errors are smaller than rsd because most 1-minute windows hold few chatters, and HLL++ counts small sets almost exactly (linear counting). The 33% maximum comes from windows with only a few chatters, where a count that is off by one is already a large relative error. Spark's HLL++ always allocates all its registers, so at rsd 0.01 and 0.02 the sketches of small windows take as much memory as the exact sets or more.
+
+### Scaling
+
+`live2h_bots`. Memory is that of the largest window of each scope: its exact id set against one sketch.
+
+| Scope | chatters in largest window | exact set | sketch (rsd 0.05) | mean error, rsd 0.05 | max error, rsd 0.05 | mean error, rsd 0.02 |
+|---|---|---|---|---|---|---|
+| per channel, 1 min | 474 | 37.9 KB | 416 B | 1.41% | 33.3% | 0.30% |
+| per channel, 5 min | 955 | 76.1 KB | 416 B | 1.74% | 20.0% | 0.40% |
+| per channel, 15 min | 1,564 | 158.4 KB | 416 B | 1.62% | 14.3% | 0.34% |
+| per channel, 60 min | 3,529 | 332.4 KB | 416 B | 2.10% | 6.7% | 0.48% |
+| per channel, whole recording | 5,731 | 480.9 KB | 416 B | 2.73% | 8.5% | 0.73% |
+| all channels, whole recording | 16,688 | 1.60 MB | 416 B | 8.56% (one window) | | 2.56% |
+
+Exact memory grows by about 80–96 bytes per chatter; the sketch stays the same size. Over larger scopes the mean error moves toward the true rsd, because fewer windows are small. "All channels" is a single window, so its error is one sample (1.9 standard errors at rsd 0.05), not a mean.
+
+### Merging per-minute counts
+
+`approx_count_distinct` cannot be stored or merged, so this part uses Spark's mergeable DataSketches functions: per-minute sketches (`hll_sketch_agg`, lgConfigK chosen so that 1.04/√2^lgK ≤ rsd) merged with `hll_union_agg` and read with `hll_sketch_estimate`. `live2h_bots`, 1,434 per-minute windows:
+
+| Method | stored | hourly per channel (mean / max error) | whole recording per channel (mean / max) | all channels |
+|---|---|---|---|---|
+| sum of per-minute counts | 11.5 KB | +206% / +475% | +308% / +600% | +302% |
+| lgConfigK 14 (rsd 0.01) | 545 KB | 0.02% / 0.28% | 0.02% / 0.26% | 1.33% |
+| lgConfigK 12 (rsd 0.02) | 545 KB | 0.21% / 1.23% | 0.15% / 0.71% | 1.71% |
+| lgConfigK 9 (rsd 0.05) | 329 KB | 1.46% / 6.00% | 1.79% / 6.61% | 1.41% |
+| lgConfigK 7 (rsd 0.1) | 180 KB | 4.92% / 16.3% | 5.41% / 16.7% | 2.82% |
+| exact (per-minute id sets) | 6.3 MB | 0 | 0 | 0 |
+
+- **Sum of per-minute counts is wrong:** a chatter is counted once for every minute they write in. On `live2h_bots` the sum is about 3–4 times the real number of chatters (on `test10_bots` about 2 times). A merge of sketches cannot overcount: a user always lands in the same register with the same value, and the merge keeps the larger value of each register, so repeats add nothing.
+- **Estimators:** a sketch built from messages estimates with its HIP accumulator (standard error about 0.836/√K). After a union of two or more sketches, DataSketches can only use the registers (composite estimator, about 1.04/√K), which is what lgConfigK is chosen for. A merged window built from a single minute keeps the HIP estimate and is a little more accurate.
+- **LIST/SET mode:** a DataSketches sketch with few users stores the hashed ids themselves instead of registers, so it is small and almost exact. That is why lgConfigK 12 and 14 store the same 545 KB here and lgConfigK 14 is almost exact per channel. Spark's `approx_count_distinct` has no such mode, so its 1-minute sketches use more memory (0.60 MB at rsd 0.05 against 329 KB at lgConfigK 9).
+- Merging took 0.15–0.54 s, counting exactly from the messages 0.30–1.13 s.
+
+### Chosen rsd: keep 0.05
+
+- **Accurate enough for bot-risk.** At 1-minute windows the mean error is 1.4–1.5% and the p95 6%. `risk_level` compares `chatters_per_1k` with 50% and 100% of `baseline_low`, so an error of a few percent only matters for windows that are already right at a threshold. `first_time_share` divides two estimates, so its error can be about twice as large, which is still small next to those thresholds.
+- **Smaller rsd does not pay off at this window size.** rsd 0.02 uses about as much memory as exact counting (4.7 MB against 6.3 MB), and rsd 0.01 three times more and is slower than exact.
+- **Larger rsd saves little.** rsd 0.1 saves 312 bytes per window but doubles the p95 error to 13%.
+- **Fixed memory in a bot flood.** Exact state grows with every new account, exactly when bots flood a channel; a 416-byte sketch per window does not.
+- **Totals over longer periods** must never be the sum of `chatters_hll` (3–4 times too high). If the team needs hourly or per-stream chatter totals, storing an `hll_sketch_agg` sketch (lgConfigK 9, about 330 KB for 2 hours of all channels) and merging it would be the way; that would be a change to the `bot_risk` contract and is only a suggestion here.
 
 ## Service Ports
 
