@@ -1,6 +1,6 @@
 package com.twitchchatpulse.pds
 
-import com.twitchchatpulse.common.Schemas
+import com.twitchchatpulse.pds.BenchmarkIO.{readMessages, saveRows, timed, withWindows, writeToMongo}
 import com.twitchchatpulse.pds.SpamClusters.{Settings, SpamCluster, TextPair, TextPosts, WindowKey}
 import org.apache.spark.ml.functions.vector_to_array
 import org.apache.spark.ml.linalg.{Vector, Vectors}
@@ -8,13 +8,10 @@ import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.functions._
 import org.apache.spark.util.SizeEstimator
 
-import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Files, Paths}
 import java.sql.Timestamp
-import java.time.{Instant, ZoneOffset}
-import java.time.format.DateTimeFormatter
+import java.time.Instant
 import scala.collection.mutable
-import scala.jdk.CollectionConverters._
 
 /** The "params" object of a pds_benchmarks document. pairs: which pairs the numbers belong to. */
 case class LshParams(num_hash_tables: Int, threshold: Double, window_minutes: Int, pairs: String)
@@ -131,7 +128,7 @@ object SpamLshBenchmark {
     }
 
     // Saved first, so that a failed insert does not lose the results of a long run
-    val saved = saveRows(spark, rows, runAt)
+    val saved = saveRows(spark, rows, RowsFolder, runAt)
     println(s"\n${rows.size} rows saved to $saved")
     if (options.write) {
       writeToMongo(spark, rows)
@@ -420,19 +417,6 @@ object SpamLshBenchmark {
 
   // ---------- Input ----------
 
-  private def readMessages(spark: SparkSession, folder: String): DataFrame = {
-    val file = Paths.get(folder, "chat_messages.jsonl")
-    require(Files.exists(file), s"Not found: $file")
-    SpamClusters.chatMessages(spark.read.schema(Schemas.chatEvent).json(file.toString)).cache()
-  }
-
-  private def withWindows(messages: DataFrame, windowMinutes: Int): DataFrame =
-    messages
-      .withColumn("window", window(col("event_time"), s"$windowMinutes minutes"))
-      .withColumn("window_start", col("window.start"))
-      .withColumn("window_end", col("window.end"))
-      .drop("window")
-
   /** The chat_spam injections of ground_truth.json; empty if the file is missing. */
   private def readSpam(spark: SparkSession, folder: String): Seq[Spam] = {
     val file = Paths.get(folder, "ground_truth.json")
@@ -457,35 +441,6 @@ object SpamLshBenchmark {
       SpamClusters.similarPairs(texts, DefaultHashTables, settings.threshold).count()
     }
     texts.unpersist()
-  }
-
-  private def timed[A](block: => A): (A, Long) = {
-    val start = System.nanoTime()
-    val result = block
-    (result, (System.nanoTime() - start) / 1000000)
-  }
-
-  /** Writes the rows as JSON lines to target/lsh-benchmark/rows-<run time>.jsonl; returns the file. */
-  private def saveRows(spark: SparkSession, rows: Seq[LshBenchmark], runAt: Timestamp): Path = {
-    import spark.implicits._
-    val stamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(ZoneOffset.UTC).format(runAt.toInstant)
-    val file = RowsFolder.resolve(s"rows-$stamp.jsonl")
-    Files.createDirectories(RowsFolder)
-    Files.write(file, rows.toDS().toJSON.collect().toSeq.asJava, StandardCharsets.UTF_8)
-    file
-  }
-
-  private def writeToMongo(spark: SparkSession, rows: Seq[LshBenchmark]): Unit = {
-    import spark.implicits._
-    rows.toDS().write
-      .format("mongodb")
-      .mode("append")
-      .option("spark.mongodb.connection.uri", sys.env.getOrElse("MONGODB_URI", "mongodb://localhost:27017"))
-      .option("spark.mongodb.database", sys.env.getOrElse("MONGODB_DATABASE", "twitch_chat_pulse"))
-      .option("spark.mongodb.collection", "pds_benchmarks")
-      // Lowercase on purpose: mixed-case names make Spark log "Converting duplicated key"
-      .option("operationtype", "insert")
-      .save()
   }
 
   private def parseOptions(args: Array[String]): Options = {
