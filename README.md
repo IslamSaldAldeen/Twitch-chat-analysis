@@ -912,6 +912,121 @@ Exact memory grows by about 80–96 bytes per chatter; the sketch stays the same
 - **Fixed memory in a bot flood.** Exact state grows with every new account, exactly when bots flood a channel; a 416-byte sketch per window does not.
 - **Totals over longer periods** must never be the sum of `chatters_hll` (3–4 times too high). If the team needs hourly or per-stream chatter totals, storing an `hll_sketch_agg` sketch (lgConfigK 9, about 330 KB for 2 hours of all channels) and merging it would be the way; that would be a change to the `bot_risk` contract and is only a suggestion here.
 
+## Toxicity Streaming Job
+
+`toxicity/ToxicityStreamingJob.scala` reads `chat-messages` from Kafka and keeps real chat messages: `type = "message"`, non-empty text, no service bots (Nightbot, StreamElements, ...), no `!commands`. It scores a random share of them with the toxicity model (`roberta_toxicity_classifier_s_nlp`, Spark NLP) and counts them per channel in 5-minute windows (watermark 2 minutes). Each window is upserted into `toxicity` on `channel, window_start` with the message count, toxic messages, toxic share, distinct toxic users (HyperLogLog) and an `alert` flag. The filter and model code is shared with the evaluation export (`toxicity/ToxicityPipeline.scala`).
+
+The first run downloads the model (about 450 MB) to `~/cache_pretrained`; later runs load it from disk. Scoring is the slow part, so on a busy chat lower the sample rate.
+
+```powershell
+sbt "runMain com.twitchchatpulse.toxicity.ToxicityStreamingJob"
+```
+
+The first argument is the checkpoint folder (default `checkpoints/toxicity-stream`). To read the same Kafka events again, use a new folder:
+
+```powershell
+sbt "runMain com.twitchchatpulse.toxicity.ToxicityStreamingJob checkpoints/toxicity-run2"
+```
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `TOXICITY_SAMPLE_RATE` | `1.0` | share of messages that are scored, between 0.0 and 1.0 |
+| `TOXICITY_ALERT_SHARE` | `0.10` | toxic share that sets `alert` |
+| `TOXICITY_ALERT_MIN_MESSAGES` | `50` | a window needs at least this many messages for an alert |
+| `TOXICITY_MAX_OFFSETS_PER_TRIGGER` | `3000` | most Kafka events read per micro-batch |
+| `TOXICITY_STARTING_OFFSETS` | `earliest` | where a new checkpoint starts reading: `earliest` or `latest` |
+
+`KAFKA_BOOTSTRAP_SERVERS`, `MONGODB_URI` and `MONGODB_DATABASE` are read too. Set the variables in the same PowerShell window before starting the job, for example:
+
+```powershell
+$env:TOXICITY_SAMPLE_RATE = "0.5"
+$env:TOXICITY_STARTING_OFFSETS = "latest"
+sbt "runMain com.twitchchatpulse.toxicity.ToxicityStreamingJob"
+```
+
+A window is updated after every micro-batch while it is open, so the same document can be written several times with growing counts.
+
+## Toxicity Evaluation
+
+How good the model is on Twitch chat was measured on a hand-labelled sample. The method, the results and the conclusion are in [docs/toxicity_evaluation.md](docs/toxicity_evaluation.md). Short version: precision 7% (7 of 100 flagged messages are toxic), 3 of 200 not-flagged messages are toxic; the model reacts mostly to swearing.
+
+`toxicity/ToxicityLabelExport.scala` scores a JSONL chat file with the same filter and model as the streaming job (no Kafka, no MongoDB) and writes three CSV files:
+- `all_scored.csv`: every scored message with `is_toxic` and `timed_out_after` (a timeout or ban of the same user within 60 seconds)
+- `to_label.csv`: 100 random flagged and 200 random not-flagged messages (seed 42), shuffled, without the model output, with an empty `label` column
+- `to_label_key.csv`: `msg_id`, `is_toxic` and `timed_out_after` for the same 300 messages
+
+Arguments: input file (default `data/sample/chat_sample.jsonl`) and output folder (default `output/toxicity_eval`, git-ignored).
+
+```powershell
+sbt "runMain com.twitchchatpulse.toxicity.ToxicityLabelExport"
+sbt "runMain com.twitchchatpulse.toxicity.ToxicityLabelExport data/recordings/<session>/chat_messages.jsonl output/toxicity_eval"
+```
+
+The labels (`msg_id,label`) and the key are in `data/eval/`, without usernames or message text. `scripts/score_toxicity_labels.py` (standard library only) prints precision, miss rate, their 95% Wilson intervals, the estimated recall and true toxic share for the full run, and the timeout check. The full-run totals are arguments, with the values of the evaluated run as defaults:
+
+```powershell
+py scripts/score_toxicity_labels.py
+py scripts/score_toxicity_labels.py --labels data/eval/toxicity_labels.csv --key data/eval/toxicity_label_key.csv --scored-total 21879 --flagged-total 464
+```
+
+## Bloom Filter Benchmark
+
+`pds/BloomFilterBenchmark.scala` answers "is this chatter returning or new?" with a Bloom filter and compares it with an exact `HashSet` (file only, no Kafka). The recording is split at the median `ts_ms`: the users of the first half are the history, the users of the second half are checked against it. Users are matched across all channels.
+
+For each target false positive probability (fpp 0.1, 0.01, 0.001) it measures the false positive rate (new users called returning), false negatives (always 0), the filter size against the exact set, and the time (median of 3 runs). One document per fpp is inserted into `pds_benchmarks` with `structure = "bloom"`; every run adds new documents.
+
+The first argument is the input JSONL file (default `data/sample/chat_sample.jsonl`). `MONGODB_URI` and `MONGODB_DATABASE` are read from the environment.
+
+```powershell
+sbt "runMain com.twitchchatpulse.pds.BloomFilterBenchmark"
+sbt "runMain com.twitchchatpulse.pds.BloomFilterBenchmark data/recordings/<session>/chat_messages.jsonl"
+```
+
+## Batch Reports
+
+Three batch jobs in `batch/` read the MongoDB collections that the streaming jobs write and add results to them. They use `MONGODB_URI` and `MONGODB_DATABASE` (shared code in `MongoHelper.scala`).
+
+All three take the data mode as the first argument:
+- `real` (default): only documents without a `source` field
+- `fake`: only the sample documents (`source: "fake"`) from `mongodb/seed_fake_data.py`, to try the jobs without real data
+
+| Job | Reads | Writes |
+|---|---|---|
+| `BaselinesJob` | `bot_risk` | `baselines`: 25th percentile, median and 75th percentile of chatters per 1K viewers per category and size bucket (groups with fewer than 30 windows are dropped), plus the `__all__` fallback document; replaced on `category, size_bucket` |
+| `HighlightClipMatchJob` | `highlights`, `clips` | `matched_clip` and `clip_url` in `highlights`; prints precision and recall of the highlights against the viewer clips |
+| `StreamReportsJob` | viewer and chat events, `bot_risk`, `toxicity`, `highlights`, `clips`, `top_chatters` | `stream_reports`: one document per finished stream, replaced on `stream_id` |
+
+`StreamReportsJob` takes a recording folder as an optional second argument (real mode only). It then reads the chat and viewer events from the files in that folder (`chat_messages.jsonl` and `viewer_counts.jsonl`, or the sample files in `data/sample`) instead of from Kafka, which keeps events for only 7 days. A stream counts as finished 10 minutes after its last viewer poll, or when its channel has a newer stream.
+
+Run them in this order, after the streaming jobs have written data (bot risk, highlights, toxicity, top chatters) and the clips were fetched:
+
+```powershell
+sbt "runMain com.twitchchatpulse.batch.BaselinesJob"
+sbt "runMain com.twitchchatpulse.batch.HighlightClipMatchJob"
+sbt "runMain com.twitchchatpulse.batch.StreamReportsJob"
+```
+
+1. `BaselinesJob` first: the bot-risk job reads `baselines` when it starts, so run it again after collecting more `bot_risk` windows, then restart the bot-risk job.
+2. `HighlightClipMatchJob` next, so the highlights carry their matched clips.
+3. `StreamReportsJob` last, because it summarises all the other collections.
+
+With a recording, or with the sample data:
+
+```powershell
+sbt "runMain com.twitchchatpulse.batch.StreamReportsJob real data/recordings/<session>"
+sbt "runMain com.twitchchatpulse.batch.StreamReportsJob real data/sample"
+```
+
+With the fake data (no Kafka needed):
+
+```powershell
+sbt "runMain com.twitchchatpulse.batch.BaselinesJob fake"
+sbt "runMain com.twitchchatpulse.batch.HighlightClipMatchJob fake"
+sbt "runMain com.twitchchatpulse.batch.StreamReportsJob fake"
+```
+
+Running a job again replaces its earlier results, so it is safe to repeat.
+
 ## Service Ports
 
 | Service | Port |

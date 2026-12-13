@@ -49,13 +49,13 @@ case class BloomBenchmark(
  * One document per fpp is inserted into the MongoDB collection "pds_benchmarks".
  *
  * Settings:
- *  - first program argument: input JSONL file (default C:\Users\islam\Desktop\live_chat_test.jsonl)
+ *  - first program argument: input JSONL file (default data/sample/chat_sample.jsonl)
  *  - MONGODB_URI env var (default mongodb://localhost:27017)
  *  - MONGODB_DATABASE env var (default twitch_chat_pulse)
  */
 object BloomFilterBenchmark {
 
-  private val defaultInputPath = "C:\\Users\\islam\\Desktop\\live_chat_test.jsonl"
+  private val defaultInputPath = "data/sample/chat_sample.jsonl"
   private val defaultMongoUri = "mongodb://localhost:27017"
   private val defaultMongoDatabase = "twitch_chat_pulse"
   private val benchmarksCollection = "pds_benchmarks"
