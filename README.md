@@ -773,6 +773,80 @@ Conclusion: on this data, exact all-pairs is 2–6 times faster than Spark's Min
 | `late messages dropped` | the checkpoint has already seen later times; use a new checkpoint folder |
 | No `[spam]` lines during a replay | the replay started before the job was ready, or the window is still open |
 
+## Distinct Chatters (HyperLogLog)
+
+The bot-risk job counts distinct chatters per channel per 1-minute window with `approx_count_distinct(user_id)`, which uses Spark's default rsd of 0.05 (`chatters_hll` in `bot_risk`). `pds/HllBenchmark.scala` compares it with exact counting on recordings (files only, no Kafka). Messages are filtered like the bot-risk job: `type = "message"` with a channel and a user_id, with or without text.
+
+```bash
+sbt "runMain com.twitchchatpulse.pds.HllBenchmark data/recordings/live2h_bots data/recordings/test10_bots"
+sbt "Test/runMain com.twitchchatpulse.pds.HllCheck"   # checks on small data with known answers
+```
+
+| Option | Default |
+|---|---|
+| `--rsd` | `0.01,0.02,0.05,0.1` |
+| `--scaling-minutes` (per channel) | `1,5,15,60` |
+| `--no-write` | insert nothing into MongoDB |
+
+The rows are saved to `target/hll-benchmark/rows-<time>.jsonl`, then inserted into `pds_benchmarks` with `structure = "hll"` (170 rows for the two recordings). Windows longer than the recording are skipped. Relative error = |estimate − exact| / exact per window. Times are single runs after one warm-up, so they vary between runs. Memory: HLL sketches as Spark sizes them (`approx_count_distinct`) or as stored (`hll_sketch_agg`, `octet_length`); exact sets as `java.util.HashSet` estimated with `SizeEstimator`. `pds/BenchmarkIO.scala` holds the code both benchmarks share (reading recordings, saving and inserting rows).
+
+### Accuracy per rsd
+
+`live2h_bots`, 1-minute windows per channel (1,434 windows, at most 474 chatters). rsd is one standard deviation, so about 68% of the windows are expected within rsd and 95% within 2·rsd; Spark rounds the number of registers up, so its true rsd is a bit lower.
+
+| rsd | true rsd | sketch | mean error | p95 error | max error | within rsd | within 2·rsd | memory, all windows | time |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.01 | 0.81% | 13.1 KB | 0.13% | 0.79% | 7.1% | 96.3% | 98.7% | 18.8 MB | 1.81 s |
+| 0.02 | 1.63% | 3.3 KB | 0.30% | 1.75% | 7.1% | 96.4% | 99.5% | 4.7 MB | 0.65 s |
+| 0.05 | 4.60% | 416 B | 1.41% | 6.25% | 33.3% | 91.9% | 99.2% | 0.60 MB | 0.30 s |
+| 0.10 | 9.19% | 104 B | 3.78% | 12.8% | 33.3% | 89.2% | 99.0% | 0.15 MB | 0.25 s |
+| exact | | | 0 | 0 | 0 | | | 6.3 MB | 1.25 s |
+
+`test10_bots` (146 windows) gives the same picture: at rsd 0.05 a mean error of 1.5%, p95 5.6%, 94% within rsd and 100% within 2·rsd.
+
+The errors are smaller than rsd because most 1-minute windows hold few chatters, and HLL++ counts small sets almost exactly (linear counting). The 33% maximum comes from windows with only a few chatters, where a count that is off by one is already a large relative error. Spark's HLL++ always allocates all its registers, so at rsd 0.01 and 0.02 the sketches of small windows take as much memory as the exact sets or more.
+
+### Scaling
+
+`live2h_bots`. Memory is that of the largest window of each scope: its exact id set against one sketch.
+
+| Scope | chatters in largest window | exact set | sketch (rsd 0.05) | mean error, rsd 0.05 | max error, rsd 0.05 | mean error, rsd 0.02 |
+|---|---|---|---|---|---|---|
+| per channel, 1 min | 474 | 37.9 KB | 416 B | 1.41% | 33.3% | 0.30% |
+| per channel, 5 min | 955 | 76.1 KB | 416 B | 1.74% | 20.0% | 0.40% |
+| per channel, 15 min | 1,564 | 158.4 KB | 416 B | 1.62% | 14.3% | 0.34% |
+| per channel, 60 min | 3,529 | 332.4 KB | 416 B | 2.10% | 6.7% | 0.48% |
+| per channel, whole recording | 5,731 | 480.9 KB | 416 B | 2.73% | 8.5% | 0.73% |
+| all channels, whole recording | 16,688 | 1.60 MB | 416 B | 8.56% (one window) | | 2.56% |
+
+Exact memory grows by about 80–96 bytes per chatter; the sketch stays the same size. Over larger scopes the mean error moves toward the true rsd, because fewer windows are small. "All channels" is a single window, so its error is one sample (1.9 standard errors at rsd 0.05), not a mean.
+
+### Merging per-minute counts
+
+`approx_count_distinct` cannot be stored or merged, so this part uses Spark's mergeable DataSketches functions: per-minute sketches (`hll_sketch_agg`, lgConfigK chosen so that 1.04/√2^lgK ≤ rsd) merged with `hll_union_agg` and read with `hll_sketch_estimate`. `live2h_bots`, 1,434 per-minute windows:
+
+| Method | stored | hourly per channel (mean / max error) | whole recording per channel (mean / max) | all channels |
+|---|---|---|---|---|
+| sum of per-minute counts | 11.5 KB | +206% / +475% | +308% / +600% | +302% |
+| lgConfigK 14 (rsd 0.01) | 545 KB | 0.02% / 0.28% | 0.02% / 0.26% | 1.33% |
+| lgConfigK 12 (rsd 0.02) | 545 KB | 0.21% / 1.23% | 0.15% / 0.71% | 1.71% |
+| lgConfigK 9 (rsd 0.05) | 329 KB | 1.46% / 6.00% | 1.79% / 6.61% | 1.41% |
+| lgConfigK 7 (rsd 0.1) | 180 KB | 4.92% / 16.3% | 5.41% / 16.7% | 2.82% |
+| exact (per-minute id sets) | 6.3 MB | 0 | 0 | 0 |
+
+- **Sum of per-minute counts is wrong:** a chatter is counted once for every minute they write in. On `live2h_bots` the sum is about 3–4 times the real number of chatters (on `test10_bots` about 2 times). A merge of sketches cannot overcount: a user always lands in the same register with the same value, and the merge keeps the larger value of each register, so repeats add nothing.
+- **Estimators:** a sketch built from messages estimates with its HIP accumulator (standard error about 0.836/√K). After a union of two or more sketches, DataSketches can only use the registers (composite estimator, about 1.04/√K), which is what lgConfigK is chosen for. A merged window built from a single minute keeps the HIP estimate and is a little more accurate.
+- **LIST/SET mode:** a DataSketches sketch with few users stores the hashed ids themselves instead of registers, so it is small and almost exact. That is why lgConfigK 12 and 14 store the same 545 KB here and lgConfigK 14 is almost exact per channel. Spark's `approx_count_distinct` has no such mode, so its 1-minute sketches use more memory (0.60 MB at rsd 0.05 against 329 KB at lgConfigK 9).
+- Merging took 0.15–0.54 s, counting exactly from the messages 0.30–1.13 s.
+
+### Chosen rsd: keep 0.05
+
+- **Accurate enough for bot-risk.** At 1-minute windows the mean error is 1.4–1.5% and the p95 6%. `risk_level` compares `chatters_per_1k` with 50% and 100% of `baseline_low`, so an error of a few percent only matters for windows that are already right at a threshold. `first_time_share` divides two estimates, so its error can be about twice as large, which is still small next to those thresholds.
+- **Smaller rsd does not pay off at this window size.** rsd 0.02 uses about as much memory as exact counting (4.7 MB against 6.3 MB), and rsd 0.01 three times more and is slower than exact.
+- **Larger rsd saves little.** rsd 0.1 saves 312 bytes per window but doubles the p95 error to 13%.
+- **Fixed memory in a bot flood.** Exact state grows with every new account, exactly when bots flood a channel; a 416-byte sketch per window does not.
+- **Totals over longer periods** must never be the sum of `chatters_hll` (3–4 times too high). If the team needs hourly or per-stream chatter totals, storing an `hll_sketch_agg` sketch (lgConfigK 9, about 330 KB for 2 hours of all channels) and merging it would be the way; that would be a change to the `bot_risk` contract and is only a suggestion here.
+
 ## Service Ports
 
 | Service | Port |
