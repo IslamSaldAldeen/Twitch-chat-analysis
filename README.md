@@ -55,16 +55,21 @@ TwitchChatPulse/
 │   └── sample/
 ├── docs/
 ├── src/
-│   └── main/
-│       ├── resources/
-│       │   └── log4j2.properties
+│   ├── main/
+│   │   ├── resources/
+│   │   │   └── log4j2.properties
+│   │   └── scala/
+│   │       └── com/
+│   │           └── twitchchatpulse/
+│   │               ├── batch/
+│   │               ├── common/
+│   │               ├── pds/
+│   │               └── streaming/
+│   └── test/
 │       └── scala/
 │           └── com/
 │               └── twitchchatpulse/
-│                   ├── batch/
-│                   ├── common/
-│                   ├── pds/
-│                   └── streaming/
+│                   └── pds/
 ├── .env.example
 ├── .gitignore
 ├── docker-compose.yml
@@ -649,6 +654,124 @@ If you change javaOptions in build.sbt, update this line too.
 ### Windows Note
 
 Spark checkpoints need Hadoop's Windows binaries. Set `HADOOP_HOME` to a folder whose `bin` folder contains `winutils.exe` and `hadoop.dll`, and add `%HADOOP_HOME%\bin` to `PATH`.
+
+## Spam Clusters (MinHash LSH)
+
+Finds groups of accounts that post nearly the same text in the same channel and window. The shared code is in `pds/SpamClusters.scala`:
+
+1. Normalize the text (lowercase, single spaces). Texts under 3 characters are skipped.
+2. Group the messages of each channel into 5-minute windows. Identical texts are compared only once.
+3. Turn each text into its set of character 3-grams.
+4. MinHash LSH finds the pairs with Jaccard similarity of at least 0.7. Pairs of the same account do not count.
+5. Linked texts form a cluster (connected components). Clusters with fewer than 3 accounts are dropped.
+6. Each cluster gets a `kind`: `suspicious` or `crowd_reaction` (see the table below).
+
+### Streaming job
+
+Before the first run, create the collections (`python create_collections.py` in `mongodb/`) and remove fake data (`python seed_fake_data.py --clear`).
+
+```bash
+sbt "runMain com.twitchchatpulse.streaming.SpamClustersStreaming"
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--checkpoint` | `checkpoints/spam-clusters` | progress folder |
+| `--starting-offsets` | `latest` | `earliest` reads all of Kafka; only used with a new checkpoint |
+| `--hash-tables` | `5` | MinHash hash tables |
+| `--min-accounts` | `3` | smallest cluster |
+
+Environment variables: `KAFKA_BOOTSTRAP_SERVERS`, `MONGODB_URI`, `MONGODB_DATABASE`.
+
+- Each finished window is written to `spam_clusters` with an upsert on `channel, window_start, cluster_id`, so repeated windows never create duplicates.
+- A window is written when the watermark passes its end, that is after newer messages arrive. The last window of a replay stays open.
+- To replay a recording again, use a new `--checkpoint` folder. With the old one, all its messages count as late and are dropped.
+- Old clusters are never deleted. After changing a parameter, clear the collection: `db.spam_clusters.deleteMany({})`.
+
+Test with a recording: start the job, wait until `checkpoints/<folder>/offsets/0` exists, then run `python replay.py --session live2h_bots --speed 10`. Expected: about 1600 clusters, 3 of them `suspicious` (hasanabi, the three windows of the injected spam, 50 bot accounts each).
+
+### Parameters
+
+| Parameter | Value | Why |
+|---|---|---|
+| Window | 5 minutes | `spam_clusters` contract; long enough for bots that post every 20 s |
+| Watermark | 30 seconds | chat events arrive almost in order; keeps the output delay short |
+| Text features | character 3-grams | small changes (an extra letter or emote) keep most 3-grams |
+| Similarity | Jaccard ≥ 0.7 | groups slightly changed copies, keeps different sentences apart |
+| Hash tables | 5 | pair recall 0.9998 (1 table: 0.894); more tables cost time and give little |
+| `suspicious` | ≥ 5 accounts, ≥ 70% new accounts, text ≥ 15 characters | new account: first message in the channel or no badges |
+
+The 15-character rule was added after looking at `live2h_bots`: without it, 3 short crowd reactions (at most 9 characters) were marked suspicious. On `test10_bots`, a different recording, the rule gives no false positive either.
+
+Checks of the shared code (52 checks, no Kafka or MongoDB):
+
+```bash
+sbt "Test/runMain com.twitchchatpulse.pds.SpamClustersCheck"
+```
+
+### Benchmark
+
+`pds/SpamLshBenchmark.scala` compares LSH with an exact all-pairs Jaccard on recordings (files only, no Kafka):
+
+```bash
+sbt "runMain com.twitchchatpulse.pds.SpamLshBenchmark data/recordings/live2h_bots data/recordings/test10_bots"
+```
+
+| Option | Default |
+|---|---|
+| `--hash-tables` | `1,3,5,10` |
+| `--scaling-minutes` (per channel) | `1,5,15,30,60,120` |
+| `--cross-channel-minutes` (all channels in one window) | `1,5,15,30,60`, or `none` |
+| `--no-write` | insert nothing into MongoDB |
+
+The run takes about 20 minutes. The rows are saved to `target/lsh-benchmark/rows-<time>.jsonl`, then inserted into `pds_benchmarks` (58 rows for the two recordings). Exact is split into blocks of about 2000 texts, so it uses all cores like LSH. Times are single runs after a warm-up. Memory is estimated: exact holds the 3-gram sets, LSH the MinHash values.
+
+Results on `live2h_bots` (5-minute windows, about 70,000 distinct texts):
+
+| Hash tables | Pair recall | LSH time | LSH memory |
+|---|---|---|---|
+| 1 | 0.894 | 6.7 s | 4.5 MB |
+| 3 | 0.995 | 10.3 s | 10.6 MB |
+| 5 | 0.9998 | 17.1 s | 16.8 MB |
+| 10 | 1.000 | 33.5 s | 31.9 MB |
+| exact | 1 | 3.5 s | 101.9 MB |
+
+Scaling (5 hash tables). Compared pairs = all pairs the exact method checks. Candidate share = pairs LSH has to check / compared pairs.
+
+| Windows | Compared pairs | Exact | LSH | Candidate share |
+|---|---|---|---|---|
+| per channel, 1 min | 6.0 M | 2.0 s | 12.0 s | 9.5% |
+| per channel, 5 min | 25.2 M | 3.5 s | 17.1 s | 8.3% |
+| per channel, 15 min | 66.8 M | 13.4 s | 32.1 s | 8.1% |
+| per channel, 30 min | 119 M | 19.0 s | 61.3 s | 8.4% |
+| per channel, 60 min | 213 M | 23.3 s | 78.6 s | 7.8% |
+| per channel, 120 min | 267 M | 26.7 s | 107.6 s | 8.3% |
+| all channels, 1 min | 21.5 M | 3.1 s | 12.4 s | 5.6% |
+| all channels, 5 min | 94.5 M | 11.3 s | 27.2 s | 5.1% |
+| all channels, 15 min | 259 M | 27.0 s | 51.2 s | 4.9% |
+| all channels, 30 min | 461 M | 37.8 s | 121.7 s | 5.1% |
+| all channels, 60 min | 821 M | 86.9 s | 225.0 s | 5.4% |
+
+Fitted growth (time = c · pairs^b): per channel exact b = 0.73, LSH b = 0.59; all channels exact b = 0.88, LSH b = 0.79. The lines would meet only at about 0.9 and 6.5 trillion compared pairs, far beyond any real chat window. All channels at 120 minutes took more than 15 minutes and is not in the default.
+
+Detection against `ground_truth.json` (5-minute windows, 5 hash tables):
+
+| Recording | Bots found | Precision / recall / F1 | Spam minutes flagged | Flagged minutes outside the spam |
+|---|---|---|---|---|
+| `live2h_bots` | 50 of 50 | 1.000 / 1.000 / 1.000 | 100% | 5.0 |
+| `test10_bots` | 50 of 50 | 1.000 / 1.000 / 1.000 | 100% | 7.7 |
+
+Exact pairs give the same detection. The minutes outside come from the 5-minute windows: the spam starts and ends inside a window.
+
+Conclusion: on this data, exact all-pairs is 2–6 times faster than Spark's MinHash LSH, while LSH uses 6–8 times less memory with near-perfect recall. LSH does not get ahead because its candidate share stays at 5–9%. Short chat texts have few 3-grams, so many texts share MinHash values and land in the same buckets, and each candidate check in Spark costs much more than one exact comparison.
+
+### Troubleshooting
+
+| Problem | Cause |
+|---|---|
+| Spark or Python writes succeed, but the Docker MongoDB stays empty | A local Windows MongoDB service also listens on `localhost:27017` and gets the connections. Stop it and set it to Manual (`services.msc`, service "MongoDB"). |
+| `late messages dropped` | the checkpoint has already seen later times; use a new checkpoint folder |
+| No `[spam]` lines during a replay | the replay started before the job was ready, or the window is still open |
 
 ## Service Ports
 
