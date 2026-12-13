@@ -31,11 +31,13 @@ TwitchChatPulse/
 ├── producer/
 │   ├── tests/
 │   │   ├── test_chat_events.py
+│   │   ├── test_inject_bots.py
 │   │   ├── test_recorder.py
 │   │   ├── test_replay.py
 │   │   └── test_viewer_events.py
 │   ├── chat_events.py
 │   ├── chat_producer.py
+│   ├── inject_bots.py
 │   ├── irc_parser.py
 │   ├── recorder.py
 │   ├── replay.py
@@ -533,6 +535,54 @@ Use `--shift-to-now` only with `--speed 1`: at 10x or 50x, the event times would
 Every 10 seconds it prints the progress, and at the end how many events were sent and confirmed by Kafka.
 
 Do not replay into topics that are receiving live data: replayed events with old timestamps can fall behind the Spark watermark and be dropped as late.
+
+## Bot Injection
+
+`producer/inject_bots.py` copies a recording and adds fake bot activity to the copy. Because we know exactly what was added, we can measure how well the bot and spam detection finds it. It makes two independent changes, each in one channel and one time window:
+
+- **Chat spam bots**: fake accounts that all post the same message at a steady rate. About half of the messages are identical, the rest slightly changed.
+- **View bots**: the viewer counts are multiplied, without any extra chat.
+
+Run it from the `producer` folder. Kafka is not needed, and the original recording is never changed:
+
+```powershell
+python inject_bots.py --session evening1 --out evening1_bots
+```
+
+This writes a new session to `data/recordings/evening1_bots/`: `chat_messages.jsonl`, `viewer_counts.jsonl` and `ground_truth.json`. It stops if that session already exists.
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--session` or `--path` | the recording to copy, as in replay | required |
+| `--out` | name of the new session | required |
+| `--seed` | the same seed gives the same result | `1` |
+| `--spam-channel`, `--view-channel` | where to inject | busiest chat that is live in both windows |
+| `--spam-start`, `--view-start` | time after the recording start, e.g. `90s`, `30m`, `1h30m` | at 25% and 60% of the recording |
+| `--spam-duration`, `--view-duration` | length of the window | 20% of the recording, at most `10m` |
+| `--bots` | number of fake accounts | `50` |
+| `--interval` | each bot posts once per interval | `20s` |
+| `--factor` | viewer counts are multiplied by this | `3` |
+
+Spam raises the number of chatters per viewer and view bots lower it. Keep the two windows apart in the same channel (as the defaults do), or the effects can hide each other.
+
+### Ground truth
+
+`ground_truth.json` contains the source recording, the seed, all parameters, the number of lines written, and one entry per injection:
+
+| `kind` | Fields |
+|---|---|
+| `chat_spam` | `channel`, `start_ts_ms`, `end_ts_ms`, `messages`, `identical_messages`, `near_identical_messages`, `bot_user_ids` |
+| `view_bots` | `channel`, `start_ts_ms`, `end_ts_ms`, `factor`, `changed_events` |
+
+A window includes `start_ts_ms` but not `end_ts_ms`.
+
+### Replay the result
+
+```powershell
+python replay.py --session evening1_bots --speed 10
+```
+
+Do not use `--shift-to-now` when comparing the results with `ground_truth.json`: it changes the event times, but the file keeps the original ones. As with every replay, do not send it into topics that are receiving live data.
 
 ## Running the Scala Project
 
