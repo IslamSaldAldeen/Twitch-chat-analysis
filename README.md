@@ -389,6 +389,40 @@ Check the document counts:
 docker exec twitch-mongodb mongosh twitch_chat_pulse --quiet --eval "db.getCollectionNames().forEach(c => print(c, db[c].countDocuments()))"
 ```
 
+## Dashboard
+
+A Streamlit dashboard reads the MongoDB collections. It has three pages:
+- **Overview:** live, refreshes every 10 seconds.
+- **Channel report:** one finished stream, from `stream_reports`.
+- **Probabilistic structures:** the `pds_benchmarks` runs.
+
+It uses `MONGODB_URI` and `MONGODB_DATABASE` from `.env`.
+
+The sidebar switches between **Real data** and **Sample data** (the documents with `source: "fake"` from `mongodb/seed_fake_data.py`). It starts on real data if any exists, otherwise on sample data. Sections without data show which job fills them. Tested with Python 3.14.
+
+From the repo root, create the virtual environment and install the dependencies:
+
+```powershell
+py -m venv dashboard\.venv
+dashboard\.venv\Scripts\Activate.ps1
+pip install -r dashboard\requirements.txt
+```
+
+Start the dashboard (opens on http://localhost:8501):
+
+```powershell
+streamlit run dashboard/app.py
+```
+
+To see the live Overview with sample data, run `py seed_fake_data.py --recent` in `mongodb/` first. Its streams end a few minutes before now.
+
+Run the page tests (MongoDB must be running). They use the sample data and a temporary empty database, which they delete afterwards:
+
+```powershell
+pip install pytest
+python -m pytest dashboard/tests -v
+```
+
 ## Configuration
 
 Copy `.env.example` to `.env` and configure the required Twitch credentials and local settings.
