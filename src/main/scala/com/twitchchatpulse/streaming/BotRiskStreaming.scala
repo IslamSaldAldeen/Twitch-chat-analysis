@@ -5,6 +5,7 @@ import com.twitchchatpulse.common.Schemas
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.types._
 
 object BotRiskStreaming {
 
@@ -18,11 +19,29 @@ object BotRiskStreaming {
     spark.sparkContext.setLogLevel("WARN")
     spark.conf.set("spark.sql.shuffle.partitions", "8")
 
+    val kafkaBootstrapServers =
+      sys.env.getOrElse("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+
+    val mongoUri =
+      sys.env.getOrElse("MONGODB_URI", "mongodb://127.0.0.1:27017/")
+
+    val mongoDatabase =
+      sys.env.getOrElse("MONGODB_DATABASE", "twitch_chat_pulse")
+
+    // Fixed schema: the columns exist even when the collection is empty.
+    val baselineSchema = StructType(Seq(
+      StructField("category", StringType, nullable = true),
+      StructField("size_bucket", StringType, nullable = true),
+      StructField("chatters_per_1k_low", DoubleType, nullable = true),
+      StructField("chatters_per_1k_high", DoubleType, nullable = true)
+    ))
+
     val baselineDF = spark.read
       .format("mongodb")
-      .option("connection.uri", "mongodb://127.0.0.1:27017/")
-      .option("database", "twitch_chat_pulse")
+      .option("connection.uri", mongoUri)
+      .option("database", mongoDatabase)
       .option("collection", "baselines")
+      .schema(baselineSchema)
       .load()
       .select(
         col("category"),
@@ -32,12 +51,6 @@ object BotRiskStreaming {
       )
       .cache()
 
-    if (baselineDF.count() == 0) {
-      throw new IllegalStateException(
-        "The baselines collection is empty."
-      )
-    }
-
     val fallbackRows = baselineDF
       .filter(
         col("category") === "__all__" &&
@@ -46,26 +59,42 @@ object BotRiskStreaming {
       .limit(2)
       .collect()
 
-    if (fallbackRows.length != 1) {
+    if (fallbackRows.length > 1) {
       throw new IllegalStateException(
         "The baselines collection must contain exactly one general baseline."
       )
     }
 
     if (
-      fallbackRows.head.isNullAt(2) ||
-        fallbackRows.head.isNullAt(3)
+      fallbackRows.length == 1 && (
+        fallbackRows.head.isNullAt(2) ||
+          fallbackRows.head.isNullAt(3)
+        )
     ) {
       throw new IllegalStateException(
         "The general baseline must contain low and high values."
       )
     }
 
+    if (fallbackRows.isEmpty) {
+      println(
+        "WARN: No general (__all__) baseline found in baselines; " +
+          "windows without a specific baseline are written with " +
+          "baseline_low, baseline_high and risk_level = null."
+      )
+    }
+
     val fallbackLow =
-      fallbackRows.head.getAs[Double]("baseline_low")
+      if (fallbackRows.length == 1)
+        lit(fallbackRows.head.getAs[Double]("baseline_low"))
+      else
+        lit(null).cast("double")
 
     val fallbackHigh =
-      fallbackRows.head.getAs[Double]("baseline_high")
+      if (fallbackRows.length == 1)
+        lit(fallbackRows.head.getAs[Double]("baseline_high"))
+      else
+        lit(null).cast("double")
 
     val specificBaseline = baselineDF
       .filter(
@@ -96,7 +125,7 @@ object BotRiskStreaming {
 
     val chatMessages = spark.readStream
       .format("kafka")
-      .option("kafka.bootstrap.servers", "localhost:9092")
+      .option("kafka.bootstrap.servers", kafkaBootstrapServers)
       .option("subscribe", "chat-messages")
       .option("startingOffsets", "earliest")
       .load()
@@ -110,7 +139,7 @@ object BotRiskStreaming {
 
     val viewerCounts = spark.readStream
       .format("kafka")
-      .option("kafka.bootstrap.servers", "localhost:9092")
+      .option("kafka.bootstrap.servers", kafkaBootstrapServers)
       .option("subscribe", "viewer-counts")
       .option("startingOffsets", "earliest")
       .load()
@@ -203,18 +232,22 @@ object BotRiskStreaming {
     val results = matchedBaseline
       .withColumn(
         "baseline_low",
-        coalesce(col("specific_low"), lit(fallbackLow))
+        coalesce(col("specific_low"), fallbackLow)
       )
       .withColumn(
         "baseline_high",
-        coalesce(col("specific_high"), lit(fallbackHigh))
+        coalesce(col("specific_high"), fallbackHigh)
       )
       .withColumn(
         "risk_level",
         when(
-          col("chatters_per_1k") < col("baseline_low") * 0.5,
-          lit("high")
+          col("baseline_low").isNull,
+          lit(null).cast("string")
         )
+          .when(
+            col("chatters_per_1k") < col("baseline_low") * 0.5,
+            lit("high")
+          )
           .when(
             col("chatters_per_1k") < col("baseline_low"),
             lit("medium")
@@ -260,8 +293,8 @@ object BotRiskStreaming {
             batchDF.write
               .format("mongodb")
               .mode("append")
-              .option("connection.uri", "mongodb://127.0.0.1:27017/")
-              .option("database", "twitch_chat_pulse")
+              .option("connection.uri", mongoUri)
+              .option("database", mongoDatabase)
               .option("collection", "bot_risk")
               .option("operationType", "replace")
               .option("idFieldList", "channel,window_start")

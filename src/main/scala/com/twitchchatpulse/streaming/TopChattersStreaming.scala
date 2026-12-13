@@ -58,7 +58,6 @@ object TopChattersStreaming {
     StructField("rank", IntegerType, nullable = false),
     StructField("toxic_messages", IntegerType, nullable = false),
     StructField("label", StringType, nullable = false),
-    StructField("source", StringType, nullable = false),
     StructField("updated_at", TimestampType, nullable = false)
   ))
 
@@ -110,9 +109,18 @@ object TopChattersStreaming {
 
     spark.sparkContext.setLogLevel("WARN")
 
+    val kafkaBootstrapServers =
+      sys.env.getOrElse("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+
+    val mongoUri =
+      sys.env.getOrElse("MONGODB_URI", "mongodb://localhost:27017/")
+
+    val mongoDatabase =
+      sys.env.getOrElse("MONGODB_DATABASE", "twitch_chat_pulse")
+
     val chatMessages = spark.readStream
       .format("kafka")
-      .option("kafka.bootstrap.servers", "localhost:9092")
+      .option("kafka.bootstrap.servers", kafkaBootstrapServers)
       .option("subscribe", "chat-messages")
       .option("startingOffsets", "latest")
       .load()
@@ -125,7 +133,7 @@ object TopChattersStreaming {
 
     val viewerCounts = spark.readStream
       .format("kafka")
-      .option("kafka.bootstrap.servers", "localhost:9092")
+      .option("kafka.bootstrap.servers", kafkaBootstrapServers)
       .option("subscribe", "viewer-counts")
       .option("startingOffsets", "latest")
       .load()
@@ -294,7 +302,6 @@ object TopChattersStreaming {
                   index + 1,
                   0,
                   "engaged",
-                  "task7_cms",
                   updatedAt
                 )
             }
@@ -311,9 +318,9 @@ object TopChattersStreaming {
                 .mode("append")
                 .option(
                   "connection.uri",
-                  "mongodb://localhost:27017/"
+                  mongoUri
                 )
-                .option("database", "twitch_chat_pulse")
+                .option("database", mongoDatabase)
                 .option("collection", "top_chatters")
                 .option("operationType", "replace")
                 .option("upsertDocument", "true")

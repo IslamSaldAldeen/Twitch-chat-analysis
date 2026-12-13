@@ -20,6 +20,15 @@ object ChatHighlightsStreaming {
 
     spark.sparkContext.setLogLevel("WARN")
 
+    val kafkaBootstrapServers =
+      sys.env.getOrElse("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+
+    val mongoUri =
+      sys.env.getOrElse("MONGODB_URI", "mongodb://localhost:27017/")
+
+    val mongoDatabase =
+      sys.env.getOrElse("MONGODB_DATABASE", "twitch_chat_pulse")
+
     val knownBots = Seq(
       "streamelements",
       "nightbot",
@@ -60,7 +69,7 @@ object ChatHighlightsStreaming {
 
     val chatMessages = spark.readStream
       .format("kafka")
-      .option("kafka.bootstrap.servers", "localhost:9092")
+      .option("kafka.bootstrap.servers", kafkaBootstrapServers)
       .option("subscribe", "chat-messages")
       .option("startingOffsets", "latest")
       .load()
@@ -73,7 +82,7 @@ object ChatHighlightsStreaming {
 
     val viewerCounts = spark.readStream
       .format("kafka")
-      .option("kafka.bootstrap.servers", "localhost:9092")
+      .option("kafka.bootstrap.servers", kafkaBootstrapServers)
       .option("subscribe", "viewer-counts")
       .option("startingOffsets", "latest")
       .load()
@@ -421,10 +430,10 @@ object ChatHighlightsStreaming {
         batchHighlights.write
           .format("mongodb")
           .mode("append")
-          .option("connection.uri", "mongodb://localhost:27017/")
-          .option("database", "twitch_chat_pulse")
-          .option("collection", "highlights_test_v10")
-          .option("operationType", "replace")
+          .option("connection.uri", mongoUri)
+          .option("database", mongoDatabase)
+          .option("collection", "highlights")
+          .option("operationType", "update")
           .option("upsertDocument", "true")
           .option("idFieldList", "channel,window_start")
           .save()

@@ -15,10 +15,10 @@ object CMSBenchmark {
     "data/recordings/live2h_bots/chat_messages.jsonl"
 
   private val MongoUri =
-    "mongodb://127.0.0.1:27017/"
+    sys.env.getOrElse("MONGODB_URI", "mongodb://127.0.0.1:27017/")
 
   private val MongoDatabase =
-    "twitch_chat_pulse"
+    sys.env.getOrElse("MONGODB_DATABASE", "twitch_chat_pulse")
 
   private val MongoCollection =
     "pds_benchmarks"
