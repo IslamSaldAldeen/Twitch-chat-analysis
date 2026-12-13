@@ -65,6 +65,7 @@ pip-wheel-metadata/
 # Local data (keep sample data tracked)
 data/raw/
 data/processed/
+data/recordings/
 
 # Spark local output
 spark-warehouse/
