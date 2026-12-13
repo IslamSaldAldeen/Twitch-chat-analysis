@@ -11,6 +11,7 @@ import data
 LIVE_MINUTES = 10      # a channel is live if it has a bot_risk window this recent
 OPEN_MINUTES = 15      # alerts this recent count as open
 ALERT_HOURS = 24       # how far back the alerts list goes
+TOXICITY_MINUTES = 15  # toxicity windows older than this are not shown in the live channels table
 REFRESH_SECONDS = 10
 
 
@@ -74,7 +75,10 @@ def live_channels(mode, recent):
               .groupby("channel", as_index=False).tail(1)
               .set_index("channel"))
 
-    toxicity = data.find_df(mode, "toxicity", {"channel": {"$in": list(latest.index)}},
+    # Only recent windows: an old toxic share would look like the current one
+    toxicity = data.find_df(mode, "toxicity",
+                            {"channel": {"$in": list(latest.index)},
+                             "window_end": {"$gte": data.minutes_ago(TOXICITY_MINUTES)}},
                             sort=[("window_start", -1)])
     toxic_share = (toxicity.groupby("channel")["toxic_share"].first()
                    if not toxicity.empty else pd.Series(dtype=float))

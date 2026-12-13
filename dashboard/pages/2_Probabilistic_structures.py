@@ -29,9 +29,9 @@ STRUCTURES = {
     "cms": {
         "title": "Count-Min Sketch",
         "explanation": (
-            "Counts how often each word or emote appears (e.g. LUL spikes for highlights) and how "
-            "many messages each user sends (top chatters), in a fixed-size table. Counts can only "
-            "be too high, never too low; eps sets the size of that error."),
+            "Estimates how many messages each user sends, for the top chatters of a stream, in a "
+            "fixed-size table instead of one counter per user. Counts can only be too high, never "
+            "too low; eps sets the size of that error."),
     },
     "lsh": {
         "title": "MinHash LSH",

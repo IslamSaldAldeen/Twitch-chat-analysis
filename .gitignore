@@ -75,3 +75,4 @@ checkpoints/
 Thumbs.db
 # IntelliJ IDEA project settings
 .idea/
+output/

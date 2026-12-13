@@ -24,13 +24,13 @@ import scala.jdk.CollectionConverters._
  *  - to_label_key.csv: msg_id, is_toxic and timed_out_after for the same 300 messages
  *
  * Arguments:
- *  - first: input JSONL path (default C:\Users\islam\Desktop\live_chat_test.jsonl)
- *  - second: output folder (default C:\Users\islam\Desktop\toxicity_eval)
+ *  - first: input JSONL path (default data/sample/chat_sample.jsonl)
+ *  - second: output folder (default output/toxicity_eval)
  */
 object ToxicityLabelExport {
 
-  private val defaultInputPath = "C:\\Users\\islam\\Desktop\\live_chat_test.jsonl"
-  private val defaultOutputDir = "C:\\Users\\islam\\Desktop\\toxicity_eval"
+  private val defaultInputPath = "data/sample/chat_sample.jsonl"
+  private val defaultOutputDir = "output/toxicity_eval"
 
   // A message counts as timed out if a timeout_ban for the same user and channel
   // happens between 0 and this many milliseconds after it

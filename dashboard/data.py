@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -58,6 +59,18 @@ def settings():
             os.getenv("MONGODB_DATABASE", DEFAULT_DATABASE))
 
 
+def host_port(uri):
+    """Only the host:port part of a MongoDB URI, without the scheme, user, password, path or options."""
+    rest = uri.split("://", 1)[-1]
+    hosts = rest.split("/", 1)[0].split("?", 1)[0]
+    return hosts.rsplit("@", 1)[-1]
+
+
+def _without_credentials(text):
+    """Removes user:password@ from any URI in a message."""
+    return re.sub(r"(mongodb(?:\+srv)?://)[^@/\s]*@", r"\1", text)
+
+
 @st.cache_resource(show_spinner=False)
 def _client(uri):
     # Fail after a few seconds instead of hanging; return dates as UTC datetimes.
@@ -74,7 +87,7 @@ def _ping(uri):
         _client(uri).admin.command("ping")
         return None
     except PyMongoError as error:
-        return str(error).split(",")[0]
+        return _without_credentials(str(error).split(",")[0])
 
 
 def source_filter(mode):
@@ -101,7 +114,7 @@ def page_setup(title, icon):
     error = _ping(uri)
     if error:
         st.title(title)
-        st.warning(f"MongoDB is not reachable at {uri}. Start it with `docker compose up -d`, "
+        st.warning(f"MongoDB is not reachable at {host_port(uri)}. Start it with `docker compose up -d`, "
                    f"then reload this page.")
         st.caption(error)
         st.stop()
