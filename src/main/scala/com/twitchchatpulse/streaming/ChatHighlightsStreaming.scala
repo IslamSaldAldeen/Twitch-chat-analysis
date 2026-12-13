@@ -51,11 +51,11 @@ object ChatHighlightsStreaming {
       "where", "why", "how", "as", "so"
     )
 
-    val minTokenCount = 5L
+    val minTokenCount = 10L
     val minMessageCount = 10L
     val spikeThreshold = 3.0
     val highThreshold = 5.0
-    val tokenBaselineFloor = 0.1
+    val tokenBaselineFloor = 1.0
     val messageBaselineFloor = 1.0
 
     val chatMessages = spark.readStream
@@ -423,16 +423,13 @@ object ChatHighlightsStreaming {
           .mode("append")
           .option("connection.uri", "mongodb://localhost:27017/")
           .option("database", "twitch_chat_pulse")
-          .option("collection", "highlights_live2h_validation_v4")
+          .option("collection", "highlights_test_v10")
           .option("operationType", "replace")
           .option("upsertDocument", "true")
           .option("idFieldList", "channel,window_start")
           .save()
       }
-      .option(
-        "checkpointLocation",
-        "checkpoints/task6-highlights-v8"
-      )
+      .option("collection", "highlights")
       .start()
 
     spark.streams.awaitAnyTermination()
