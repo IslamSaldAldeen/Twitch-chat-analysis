@@ -19,6 +19,9 @@ object TopChattersStreaming {
   private val TopK = 100
   private val CandidateCapacity = 500
 
+  private val MinimumMessagesForSpamCheck = 10
+  private val DistinctTextRatioThreshold = 0.3
+
   private val knownBots = Seq(
     "streamelements",
     "nightbot",
@@ -41,9 +44,15 @@ object TopChattersStreaming {
                                 counter: Long
                               )
 
+  private case class UserTextStats(
+                                    totalMessages: Long,
+                                    textCounts: mutable.Map[String, Long]
+                                  )
+
   private case class StreamState(
                                   sketch: CountMinSketch,
-                                  candidates: mutable.Map[String, Candidate]
+                                  candidates: mutable.Map[String, Candidate],
+                                  userTextStats: mutable.Map[String, UserTextStats]
                                 )
 
   private val states =
@@ -58,6 +67,7 @@ object TopChattersStreaming {
     StructField("rank", IntegerType, nullable = false),
     StructField("toxic_messages", IntegerType, nullable = false),
     StructField("label", StringType, nullable = false),
+    StructField("source", StringType, nullable = false),
     StructField("updated_at", TimestampType, nullable = false)
   ))
 
@@ -98,6 +108,67 @@ object TopChattersStreaming {
     }
   }
 
+  private def updateUserTextStats(
+                                   userTextStats: mutable.Map[String, UserTextStats],
+                                   userId: String,
+                                   normalizedText: String,
+                                   increment: Long
+                                 ): Unit = {
+
+    userTextStats.get(userId) match {
+
+      case Some(existing) =>
+        val updatedTextCount =
+          existing.textCounts.getOrElse(normalizedText, 0L) + increment
+
+        existing.textCounts.update(normalizedText, updatedTextCount)
+
+        userTextStats.update(
+          userId,
+          existing.copy(
+            totalMessages = existing.totalMessages + increment
+          )
+        )
+
+      case None =>
+        val textCounts = mutable.Map[String, Long](
+          normalizedText -> increment
+        )
+
+        userTextStats.put(
+          userId,
+          UserTextStats(
+            increment,
+            textCounts
+          )
+        )
+    }
+  }
+
+  private def classifyUser(
+                            stats: Option[UserTextStats]
+                          ): String = {
+
+    stats match {
+
+      case Some(userStats)
+        if userStats.totalMessages >= MinimumMessagesForSpamCheck =>
+
+        val distinctRatio =
+          userStats.textCounts.size.toDouble /
+            userStats.totalMessages
+
+        if (distinctRatio < DistinctTextRatioThreshold) {
+          "spammy"
+        } else {
+          "engaged"
+        }
+
+      case _ =>
+        "engaged"
+    }
+  }
+
   def main(args: Array[String]): Unit = {
 
     val spark = SparkSession.builder()
@@ -109,18 +180,9 @@ object TopChattersStreaming {
 
     spark.sparkContext.setLogLevel("WARN")
 
-    val kafkaBootstrapServers =
-      sys.env.getOrElse("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-
-    val mongoUri =
-      sys.env.getOrElse("MONGODB_URI", "mongodb://localhost:27017/")
-
-    val mongoDatabase =
-      sys.env.getOrElse("MONGODB_DATABASE", "twitch_chat_pulse")
-
     val chatMessages = spark.readStream
       .format("kafka")
-      .option("kafka.bootstrap.servers", kafkaBootstrapServers)
+      .option("kafka.bootstrap.servers", "localhost:9092")
       .option("subscribe", "chat-messages")
       .option("startingOffsets", "latest")
       .load()
@@ -133,7 +195,7 @@ object TopChattersStreaming {
 
     val viewerCounts = spark.readStream
       .format("kafka")
-      .option("kafka.bootstrap.servers", kafkaBootstrapServers)
+      .option("kafka.bootstrap.servers", "localhost:9092")
       .option("subscribe", "viewer-counts")
       .option("startingOffsets", "latest")
       .load()
@@ -160,6 +222,14 @@ object TopChattersStreaming {
       .filter(
         !lower(coalesce(col("badges"), lit("")))
           .contains("bot-badge/")
+      )
+      .withColumn(
+        "normalized_text",
+        lower(
+          trim(
+            regexp_replace(col("text"), "\\s+", " ")
+          )
+        )
       )
 
     val chatWithWindow = validMessages
@@ -198,7 +268,8 @@ object TopChattersStreaming {
         col("chat.channel").as("channel"),
         col("viewers.stream_id").as("stream_id"),
         col("chat.user_id").as("user_id"),
-        col("chat.username").as("username")
+        col("chat.username").as("username"),
+        col("chat.normalized_text").as("normalized_text")
       )
 
     messagesWithStream.writeStream
@@ -224,7 +295,10 @@ object TopChattersStreaming {
                 col("channel") === lit(channel) &&
                   col("stream_id") === lit(streamId)
               )
-              .filter(col("user_id").isNotNull)
+              .filter(
+                col("user_id").isNotNull &&
+                  col("normalized_text").isNotNull
+              )
 
             val batchSketch = streamBatch.stat.countMinSketch(
               "user_id",
@@ -242,7 +316,8 @@ object TopChattersStreaming {
               case None =>
                 val newState = StreamState(
                   batchSketch,
-                  mutable.Map[String, Candidate]()
+                  mutable.Map[String, Candidate](),
+                  mutable.Map[String, UserTextStats]()
                 )
 
                 states.put(streamKey, newState)
@@ -260,6 +335,7 @@ object TopChattersStreaming {
             batchCandidates.foreach { candidate =>
 
               val userId = candidate.getAs[String]("user_id")
+
               val username = Option(
                 candidate.getAs[String]("username")
               ).getOrElse(userId)
@@ -271,6 +347,31 @@ object TopChattersStreaming {
                 state.candidates,
                 userId,
                 username,
+                increment
+              )
+            }
+
+            val batchTextStats = streamBatch
+              .groupBy("user_id", "normalized_text")
+              .agg(
+                count("*").as("text_count")
+              )
+              .collect()
+
+            batchTextStats.foreach { textRow =>
+
+              val userId = textRow.getAs[String]("user_id")
+
+              val normalizedText =
+                textRow.getAs[String]("normalized_text")
+
+              val increment =
+                textRow.getAs[Long]("text_count")
+
+              updateUserTextStats(
+                state.userTextStats,
+                userId,
+                normalizedText,
                 increment
               )
             }
@@ -293,6 +394,10 @@ object TopChattersStreaming {
             val resultRows = rankedCandidates.zipWithIndex.map {
               case ((userId, username, estimatedCount), index) =>
 
+                val label = classifyUser(
+                  state.userTextStats.get(userId)
+                )
+
                 Row(
                   channel,
                   streamId,
@@ -301,7 +406,8 @@ object TopChattersStreaming {
                   estimatedCount,
                   index + 1,
                   0,
-                  "engaged",
+                  label,
+                  "task7_cms",
                   updatedAt
                 )
             }
@@ -318,9 +424,9 @@ object TopChattersStreaming {
                 .mode("append")
                 .option(
                   "connection.uri",
-                  mongoUri
+                  "mongodb://localhost:27017/"
                 )
-                .option("database", mongoDatabase)
+                .option("database", "twitch_chat_pulse")
                 .option("collection", "top_chatters")
                 .option("operationType", "replace")
                 .option("upsertDocument", "true")
@@ -331,18 +437,24 @@ object TopChattersStreaming {
                 .save()
             }
 
+            val spammyCount = rankedCandidates.count {
+              case (userId, _, _) =>
+                classifyUser(state.userTextStats.get(userId)) == "spammy"
+            }
+
             println(
               s"Batch $batchId | Channel: $channel | " +
                 s"Stream: $streamId | " +
                 s"Candidates: ${state.candidates.size} | " +
-                s"Top Chatters: ${rankedCandidates.size}"
+                s"Top Chatters: ${rankedCandidates.size} | " +
+                s"Spammy: $spammyCount"
             )
           }
         }
       }
       .option(
         "checkpointLocation",
-        "checkpoints/task7-top-chatters"
+        "checkpoints/task7-top-chatters-spam-v1"
       )
       .start()
 
