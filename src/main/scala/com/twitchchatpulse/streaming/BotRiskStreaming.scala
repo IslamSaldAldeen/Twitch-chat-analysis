@@ -160,9 +160,10 @@ object BotRiskStreaming {
       )
       .agg(
         count("*").as("messages"),
-        approx_count_distinct(col("user_id")).as("chatters_hll"),
+        approx_count_distinct(col("user_id"), 0.05).as("chatters_hll"),
         approx_count_distinct(
-          when(col("is_first_msg") === true, col("user_id"))
+          when(col("is_first_msg") === true, col("user_id")),
+          0.05
         ).as("first_time_chatters")
       )
 

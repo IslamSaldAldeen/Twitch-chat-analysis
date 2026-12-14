@@ -386,6 +386,7 @@ object ChatHighlightsStreaming {
       .filter(col("offset_s") >= 0)
       .drop("started_at")
 
+
     highlightsWithStream.writeStream
       .outputMode("append")
       .foreachBatch { (batchDF: DataFrame, batchId: Long) =>
@@ -438,7 +439,7 @@ object ChatHighlightsStreaming {
           .option("idFieldList", "channel,window_start")
           .save()
       }
-      .option("collection", "highlights")
+      .option("checkpointLocation", "checkpoints/task6-highlights-v12")
       .start()
 
     spark.streams.awaitAnyTermination()
