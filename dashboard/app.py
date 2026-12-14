@@ -12,6 +12,7 @@ LIVE_MINUTES = 10      # a channel is live if it has a bot_risk window this rece
 OPEN_MINUTES = 15      # alerts this recent count as open
 ALERT_HOURS = 24       # how far back the alerts list goes
 TOXICITY_MINUTES = 15  # toxicity windows older than this are not shown in the live channels table
+TOXICITY_MIN_MESSAGES = 20  # a window with fewer messages (e.g. one that just started) is skipped
 REFRESH_SECONDS = 10
 
 
@@ -75,10 +76,12 @@ def live_channels(mode, recent):
               .groupby("channel", as_index=False).tail(1)
               .set_index("channel"))
 
-    # Only recent windows: an old toxic share would look like the current one
+    # Only recent windows: an old toxic share would look like the current one.
+    # The newest window with enough messages: a window that just started would show 0.0%.
     toxicity = data.find_df(mode, "toxicity",
                             {"channel": {"$in": list(latest.index)},
-                             "window_end": {"$gte": data.minutes_ago(TOXICITY_MINUTES)}},
+                             "window_end": {"$gte": data.minutes_ago(TOXICITY_MINUTES)},
+                             "messages": {"$gte": TOXICITY_MIN_MESSAGES}},
                             sort=[("window_start", -1)])
     toxic_share = (toxicity.groupby("channel")["toxic_share"].first()
                    if not toxicity.empty else pd.Series(dtype=float))
@@ -132,6 +135,8 @@ def live(mode):
     data.card(c3, "Open alerts", str(len(open_alerts)),
               f"bot risk, toxicity and spam, last {OPEN_MINUTES} min")
     data.card(c4, "Highlights", str(len(highlights_hour)), "in the last hour")
+    st.caption("Bot risk windows are final about 3 minutes after the minute ends (watermark), "
+               "so the live numbers lag a few minutes.")
 
     st.subheader("Live channels")
     if recent.empty and not data.find(mode, "bot_risk", limit=1):

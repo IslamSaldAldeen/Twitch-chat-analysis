@@ -66,20 +66,60 @@ def param_value(value):
     return str(value)
 
 
+def missing(value):
+    return value is None or (isinstance(value, float) and pd.isna(value))
+
+
 def params_text(params):
+    """The parameters a run has; empty ones (e.g. lg_config_k of an approx_count_distinct run) are left out."""
     if not isinstance(params, dict):
         return ""
-    return ", ".join(f"{k}={param_value(v)}" for k, v in params.items())
+    return ", ".join(f"{k}={param_value(v)}" for k, v in params.items() if not missing(v))
+
+
+# Parameters that describe the data a run used, not the structure: left out of the run labels,
+# or every window length would get its own bar.
+NOT_IN_LABEL = {"window_minutes"}
+
+
+def params_frame(group):
+    return pd.DataFrame([p if isinstance(p, dict) else {} for p in group["params"]], index=group.index)
 
 
 def main_param(group):
     """The numeric parameter that changes between runs (e.g. fpp, rsd, eps, num_hash_tables)."""
-    params = pd.DataFrame([p if isinstance(p, dict) else {} for p in group["params"]],
-                          index=group.index)
+    params = params_frame(group)
     numeric = [c for c in params if pd.api.types.is_numeric_dtype(params[c])]
     varying = [c for c in numeric if params[c].nunique() > 1]
     name = (varying or numeric or [None])[0]
     return name, (params[name] if name else None)
+
+
+def run_labels(group, param):
+    """A label per run from the parameters it really has, e.g. "rsd=0.02" or "rsd=0.05, lg_config_k=9".
+
+    Uses the numeric parameters that differ between runs (a parameter only some runs have counts too).
+    A run with none of them is labelled by its first differing text parameter (e.g. its method),
+    else by its experiment.
+    """
+    params = params_frame(group)
+    numeric = [c for c in params if pd.api.types.is_numeric_dtype(params[c]) and c not in NOT_IN_LABEL]
+    differing = [c for c in numeric
+                 if params[c].nunique() > 1 or (params[c].isna().any() and params[c].notna().any())]
+    keys = sorted(differing, key=lambda c: c != param) or ([param] if param in numeric else [])
+    texts = [c for c in params if c not in numeric and c not in NOT_IN_LABEL
+             and params[c].astype(str).nunique() > 1]
+
+    labels = []
+    for i in group.index:
+        parts = [f"{k}={param_value(params.at[i, k])}" for k in keys if not missing(params.at[i, k])]
+        if not parts:
+            text = next((params.at[i, c] for c in texts if not missing(params.at[i, c])), None)
+            if text is None:
+                text = group.at[i, "experiment"] if "experiment" in group else ""
+            parts = [str(text)]
+        labels.append(", ".join(parts))
+    return pd.Series(labels, index=group.index)
 
 
 def log_scale_if_wide(values):
@@ -140,12 +180,16 @@ def approx_vs_exact(group, param, values, approx, exact, title, kind):
     A bar on a log scale cannot start at 0, so every bar is drawn from a positive
     baseline (y2) a bit below the smallest value, which is also the bottom of the axis.
     """
+    labels = run_labels(group, param)
+    # Left to right by the main parameter, runs without it last
+    main = values if values is not None else pd.Series(float("nan"), index=group.index)
+    by_main = sorted(group.index, key=lambda i: (pd.isna(main[i]), 0 if pd.isna(main[i]) else main[i], labels[i]))
+    order = {label: n for n, label in enumerate(dict.fromkeys(labels[i] for i in by_main))}
     rows = []
     for i, row in group.iterrows():
-        x = f"{param}={values[i]}" if param else row.get("experiment", "")
-        order = values[i] if param else 0
-        rows.append({"param": x, "method": "Approximate", "value": row[approx], "order": order})
-        rows.append({"param": x, "method": "Exact", "value": row[exact], "order": order})
+        x = labels[i]
+        rows.append({"param": x, "method": "Approximate", "value": row[approx], "order": order[x]})
+        rows.append({"param": x, "method": "Exact", "value": row[exact], "order": order[x]})
     bars = pd.DataFrame(rows).groupby(["param", "method"], as_index=False).agg(
         value=("value", "mean"), order=("order", "first"))
     bars = bars[bars["value"] > 0]
@@ -182,9 +226,14 @@ def metric_title(group):
 
 
 def error_chart(group, param, values):
-    points = group.assign(param_value=values)
     if param is None:
         st.caption("These runs have no numeric parameter to plot against.")
+        return
+    points = group.assign(param_value=values)
+    without = points["param_value"].isna()
+    points = points[~without]
+    if points.empty:
+        st.caption(f"No runs with {param} to plot.")
         return
     encoding = {
         "x": alt.X("param_value:Q", title=param, scale=log_scale_if_wide(points["param_value"])),
@@ -201,6 +250,9 @@ def error_chart(group, param, values):
              .mark_line(color=data.ACCENT, point=alt.OverlayMarkDef(color=data.ACCENT, size=50))
              .encode(**encoding).properties(height=260))
     st.altair_chart(chart, width="stretch")
+    if without.any():
+        others = sorted(set(run_labels(group, param)[without]))
+        st.caption(f"Not on this chart (no {param}): " + "; ".join(others) + ".")
 
 
 def bloom_fpr_chart(group, values):

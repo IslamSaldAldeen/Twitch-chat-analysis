@@ -72,7 +72,9 @@ if bot_risk.empty:
     data.no_data("bot_risk")
 else:
     chart_data = bot_risk.assign(minute=minutes_in_stream(bot_risk["window_start"]))
-    x = alt.X("minute:Q", title="Minutes into stream")
+    # Whole minutes, about 10 ticks
+    x = alt.X("minute:Q", title="Minutes into stream",
+              axis=alt.Axis(format="d", tickMinStep=1, tickCount=10))
     layers = [
         alt.Chart(chart_data).mark_area(opacity=0.18, color=data.ACCENT)
         .encode(x=x, y="baseline_low:Q", y2="baseline_high:Q"),

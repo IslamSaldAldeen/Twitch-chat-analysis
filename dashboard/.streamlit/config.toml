@@ -8,5 +8,9 @@ primaryColor = "#a78bfa"
 [server]
 headless = true
 
+[client]
+# Hides the "Deploy" button and the developer options in the toolbar
+toolbarMode = "minimal"
+
 [browser]
 gatherUsageStats = false

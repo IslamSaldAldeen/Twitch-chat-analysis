@@ -207,6 +207,45 @@ def test_partial_data(empty_database):
     assert [h.value for h in at.header] == ["HyperLogLog"]
 
 
+def test_toxic_share_skips_small_windows(empty_database):
+    """The live table shows the newest toxicity window with enough messages, or "–" if none has."""
+    from datetime import timedelta
+
+    db = MongoClient(URI)[empty_database]
+    minute = data.now().replace(second=0, microsecond=0) - timedelta(minutes=2)
+    for channel in ["busy", "quiet"]:
+        db["bot_risk"].insert_one({
+            "channel": channel, "category": "Just Chatting", "window_start": minute,
+            "window_end": minute + timedelta(minutes=1), "viewers": 1000, "messages": 60,
+            "chatters_hll": 20, "chatters_per_1k": 20.0, "baseline_low": 10, "baseline_high": 30,
+            "risk_level": "low"})
+
+    def toxicity(channel, minutes_ago, messages, share):
+        start = minute - timedelta(minutes=minutes_ago)
+        db["toxicity"].insert_one({
+            "channel": channel, "window_start": start, "window_end": start + timedelta(minutes=5),
+            "messages": messages, "toxic_messages": round(messages * share), "toxic_share": share,
+            "alert": False})
+
+    small = app_constant("TOXICITY_MIN_MESSAGES") - 1
+    toxicity("busy", 0, small, 0.0)      # just started: too few messages
+    toxicity("busy", 5, 200, 0.12)       # the previous window is shown
+    toxicity("quiet", 0, small, 0.5)     # no window with enough messages
+
+    at = run(APP, data.REAL)
+    live = at.dataframe[0].value.set_index("Channel")
+    assert live.loc["busy", "Toxic share"] == "12.0%"
+    assert live.loc["quiet", "Toxic share"] == "–"
+
+
+def app_constant(name):
+    """A constant of app.py, read from its source (importing app.py would run the page)."""
+    for line in APP.read_text(encoding="utf-8").splitlines():
+        if line.startswith(f"{name} ="):
+            return int(line.split("=")[1].split("#")[0])
+    raise KeyError(name)
+
+
 # ---------- MongoDB down ----------
 
 @pytest.mark.parametrize("page", [APP, CHANNEL_REPORT, STRUCTURES])
