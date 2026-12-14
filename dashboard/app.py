@@ -93,7 +93,7 @@ def live_channels(mode, recent):
             "Channel": channel,
             "Category": doc.get("category"),
             "Viewers": int(doc["viewers"]),
-            "Chatters per 1K": round(float(doc["chatters_per_1k"]), 1),
+            "Chatters per 1K": float(doc["chatters_per_1k"]),
             "Normal range": f"{doc['baseline_low']:.0f}–{doc['baseline_high']:.0f}",
             "Bot risk": data.risk_label(doc["risk_level"]),
             "Toxic share": data.pct(toxic_share.get(channel)),
@@ -140,8 +140,10 @@ def live(mode):
         st.info(f"**No live channels.** No channel had a bot risk window in the last {LIVE_MINUTES} minutes.")
     else:
         table = live_channels(mode, recent)
-        st.dataframe(table.style.map(risk_colour, subset=["Bot risk"]),
-                     hide_index=True, width="stretch")
+        # A Styler shows floats with 6 decimals unless told otherwise.
+        styled = (table.style.map(risk_colour, subset=["Bot risk"])
+                  .format({"Chatters per 1K": "{:.1f}"}))
+        st.dataframe(styled, hide_index=True, width="stretch")
 
     st.subheader("Alerts")
     if not alerts and not any(data.find(mode, name, limit=1)

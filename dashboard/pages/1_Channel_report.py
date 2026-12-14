@@ -160,7 +160,8 @@ with left:
             "User": [t.get("username") for t in top],
             "Messages (estimate)": [t.get("messages_est") for t in top],
             "Label": [str(t.get("label", "")).capitalize() for t in top],
-        }), hide_index=True, width="stretch")
+        }), hide_index=True, width="stretch",
+            column_config={"Messages (estimate)": st.column_config.NumberColumn(format="%d")})
 
 with right:
     st.subheader("Stream totals")
