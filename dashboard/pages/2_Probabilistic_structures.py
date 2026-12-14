@@ -59,10 +59,17 @@ if missing:
     st.caption("No runs yet for: " + ", ".join(missing) + ".")
 
 
+def param_value(value):
+    """A parameter for reading: 2719.0 as 2719, at most 6 significant digits for other floats."""
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else f"{value:.6g}"
+    return str(value)
+
+
 def params_text(params):
     if not isinstance(params, dict):
         return ""
-    return ", ".join(f"{k}={v}" for k, v in params.items())
+    return ", ".join(f"{k}={param_value(v)}" for k, v in params.items())
 
 
 def main_param(group):
@@ -97,7 +104,12 @@ def runs_table(group):
         "Dataset": group.get("dataset"),
     })
     st.dataframe(table, hide_index=True, width="stretch",
-                 column_config={"Error": st.column_config.NumberColumn(format="%.5f")})
+                 column_config={
+                     "Items": st.column_config.NumberColumn(format="%d"),
+                     "Error": st.column_config.NumberColumn(format="%.5f"),
+                     "Time approx (ms)": st.column_config.NumberColumn(format="%d"),
+                     "Time exact (ms)": st.column_config.NumberColumn(format="%d"),
+                 })
 
 
 # Axis labels on a log scale: bytes as B/KB/MB/GB, times as ms/s.
