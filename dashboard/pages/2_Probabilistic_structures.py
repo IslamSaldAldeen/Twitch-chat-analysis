@@ -244,9 +244,14 @@ def error_chart(group, param, values):
                     alt.Tooltip("experiment:N", title="Experiment")],
     }
     if "error_metric" in points and points["error_metric"].nunique() > 1:  # one line per metric only when there are several
+        # Short axis title: the legend names each metric, and a list of all of them is too long for the axis.
+        encoding["y"] = alt.Y("error:Q", title="Error / share")
         encoding["color"] = alt.Color("error_metric:N", title=None, legend=alt.Legend(orient="top"),
-                                      scale=alt.Scale(range=[data.ACCENT, data.ORANGE, data.GREEN]))
-    chart = (alt.Chart(points, title="Error by parameter")
+                                      scale=alt.Scale(range=[data.ACCENT, data.ORANGE, data.GREEN,
+                                                             data.RED, "#60a5fa"]))
+    # Only the columns the chart draws: the full run table (nested params, timestamps) can break it.
+    plotted = points[["param_value", "error", "error_metric", "experiment"]].reset_index(drop=True)
+    chart = (alt.Chart(plotted, title="Error by parameter")
              .mark_line(color=data.ACCENT, point=alt.OverlayMarkDef(color=data.ACCENT, size=50))
              .encode(**encoding).properties(height=260))
     st.altair_chart(chart, width="stretch")
@@ -256,8 +261,9 @@ def error_chart(group, param, values):
 
 
 def bloom_fpr_chart(group, values):
-    points = group.assign(target=values)
-    scale = log_scale_if_wide(pd.concat([points["target"], points["error"]]))
+    points = group.assign(target=values)[["target", "error"]].reset_index(drop=True)
+    # Linear from 0, not log: a measured rate of 0 is a real result, and log(0) cannot be drawn.
+    scale = alt.Scale(type="linear", zero=True)
     measured = alt.Chart(points).mark_line(point=True, color=data.ACCENT).encode(
         x=alt.X("target:Q", title="Target false positive rate (fpp)", scale=scale),
         y=alt.Y("error:Q", title="Measured false positive rate", scale=scale),
