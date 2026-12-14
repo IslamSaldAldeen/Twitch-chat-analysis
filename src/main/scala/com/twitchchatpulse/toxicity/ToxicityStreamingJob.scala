@@ -27,6 +27,7 @@ import java.time.format.DateTimeFormatter
  *  - TOXICITY_ALERT_MIN_MESSAGES env var, minimum messages in a window before an alert (default 50)
  *  - TOXICITY_MAX_OFFSETS_PER_TRIGGER env var, most Kafka events read per micro-batch (default 3000)
  *  - TOXICITY_STARTING_OFFSETS env var, where a new checkpoint starts reading: earliest or latest (default earliest)
+ *  - TOXICITY_WATERMARK_DELAY env var, how late a message may arrive and still be counted (default 30 minutes)
  *  - first program argument: checkpoint folder (default checkpoints/toxicity-stream)
  */
 object ToxicityStreamingJob {
@@ -37,6 +38,7 @@ object ToxicityStreamingJob {
   private val defaultAlertMinMessages = 50
   private val defaultMaxOffsetsPerTrigger = 3000L
   private val defaultStartingOffsets = "earliest"
+  private val defaultWatermarkDelay = "30 minutes"
   private val defaultCheckpointLocation = "checkpoints/toxicity-stream"
   private val chatTopic = "chat-messages"
   private val defaultMongoUri = "mongodb://localhost:27017"
@@ -58,6 +60,7 @@ object ToxicityStreamingJob {
     val alertMinMessages = sys.env.get("TOXICITY_ALERT_MIN_MESSAGES").map(_.toInt).getOrElse(defaultAlertMinMessages)
     val maxOffsetsPerTrigger = sys.env.get("TOXICITY_MAX_OFFSETS_PER_TRIGGER").map(_.toLong).getOrElse(defaultMaxOffsetsPerTrigger)
     val startingOffsets = sys.env.getOrElse("TOXICITY_STARTING_OFFSETS", defaultStartingOffsets)
+    val watermarkDelay = sys.env.getOrElse("TOXICITY_WATERMARK_DELAY", defaultWatermarkDelay)
     val mongoUri = sys.env.getOrElse("MONGODB_URI", defaultMongoUri)
     val mongoDatabase = sys.env.getOrElse("MONGODB_DATABASE", defaultMongoDatabase)
     val checkpointLocation = args.headOption.getOrElse(defaultCheckpointLocation)
@@ -82,6 +85,7 @@ object ToxicityStreamingJob {
     println(s"Checkpoint:    $checkpointLocation")
     println(s"Start offsets: $startingOffsets (only used by a new checkpoint)")
     println(s"Max per batch: $maxOffsetsPerTrigger Kafka events")
+    println(s"Watermark:     $watermarkDelay")
     println(s"Model:         $modelLabel")
     println("================================")
 
@@ -123,10 +127,13 @@ object ToxicityStreamingJob {
     val scored = addIsToxic(pipelineModel, sampled)
 
     // ===== 9. Windowed aggregation =====
-    // The watermark lets Spark drop a window's state once the newest event time
-    // is more than 2 minutes past that window's end; later messages are ignored.
+    // The watermark is the newest event time seen in any Kafka partition minus the delay.
+    // Messages older than it are dropped, and a window's state is removed once the watermark
+    // passes its end. When a backlog is read, partitions with busy channels fall behind the
+    // others in event time, so the delay must cover that gap or their messages are dropped
+    // (with a 2 minute delay most hasanabi messages were lost; 30 minutes kept all of them).
     val windowed = scored
-      .withWatermark("event_time", "2 minutes")
+      .withWatermark("event_time", watermarkDelay)
       .groupBy(window(col("event_time"), "5 minutes"), col("channel"))
       .agg(
         count(lit(1)).cast("int").as("messages"),
