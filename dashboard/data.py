@@ -91,10 +91,10 @@ def _ping(uri):
 
 
 def source_filter(mode):
-    """Sample data has source: "fake"; real data has no source field."""
+    """Sample data has source: "fake"; real data has no source or any other source."""
     if mode == SAMPLE:
         return {"source": "fake"}
-    return {"source": {"$exists": False}}
+    return {"source": {"$ne": "fake"}}
 
 
 @st.cache_data(ttl=CACHE_SECONDS, show_spinner=False)

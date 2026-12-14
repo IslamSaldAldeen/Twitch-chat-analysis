@@ -29,9 +29,12 @@ object MongoHelper {
     spark
   }
 
-  /** Keeps the documents of one data mode: real documents have no source field. */
+  /** Keeps the documents of one data mode: fake documents have source "fake",
+    * real documents have no source or any other source.
+    */
   def sourceFilter(mode: String): Column =
-    if (mode == "fake") col("source") === "fake" else col("source").isNull
+    if (mode == "fake") col("source") === "fake"
+    else col("source").isNull || col("source") =!= "fake"
 
   /** Reads a collection with a fixed schema: a field missing in a document becomes null. */
   def read(spark: SparkSession, collection: String, schema: StructType): DataFrame =
